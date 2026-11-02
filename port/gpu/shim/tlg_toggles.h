@@ -89,6 +89,7 @@ enum : std::uint64_t {
     ImageHashBacking = 32, ///< texture change hashes read through the backing view
     PipelinedCommands = 64, ///< SendCommand<_, true> runs in order on the draw recording thread
     ExactReadbackWaits = 128, ///< TextureCache resolve/cancel uses exact byte range
+    GpuWriteSubresourceOff = 256, ///< #24: GPU writes into the middle of an image no longer dirty it
 };
 inline bool Disabled2(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations2, __ATOMIC_RELAXED) & bit) != 0;
@@ -102,6 +103,7 @@ inline std::atomic<std::int64_t> hot_pages{0};
 /// Stall diagnostics (TLG_FRAME_STATS): per-frame deltas printed for frames over 40 ms.
 inline std::atomic<std::uint64_t> images_registered{0};
 inline std::atomic<std::uint64_t> image_upload_bytes{0};
+inline std::atomic<std::uint64_t> gpu_subresource_writes{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<unsigned long> gpu_thread_id{0}; ///< Windows thread id of the GPU command thread
