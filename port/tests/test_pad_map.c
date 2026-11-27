@@ -4,6 +4,8 @@
 #include "../src/runtime_pad.c"
 
 int tlggpu_overlay_captures_input(void) { return 0; }
+int tlggpu_photo_takes_pad(uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry) { (void)lx; (void)ly; (void)rx; (void)ry; return 0; }
+void tlggpu_overlay_notice(const char *text, float seconds) { (void)text; (void)seconds; }
 void tlggpu_mouse_take(TlgGpuMouse *m) { memset(m,0,sizeof(*m)); }
 void tlggpu_input_settings(TlgGpuInputSettings *s) { memset(s,0,sizeof(*s)); }
 uintptr_t runtime_lookup(const RuntimeExport *table, size_t count, const char *name) {
@@ -77,5 +79,9 @@ int main(void) {
     ButtonMap gp=pad_map;
     assert(apply_button_map(&gp,"cross=a|b",false)==1);
     assert(pressed_by(&gp,SDL_GAMEPAD_BUTTON_SOUTH)==BTN_CROSS && pressed_by(&gp,SDL_GAMEPAD_BUTTON_EAST)==(BTN_CROSS|BTN_CIRCLE));
+    ButtonMap comma=key_map; /* issue #115: the comma key by name, a bare ',' is the separator */
+    assert(apply_button_map(&comma,"square=Comma,circle=;",true)==2);
+    assert(pressed_by(&comma,SDL_SCANCODE_COMMA)==BTN_SQUARE && pressed_by(&comma,SDL_SCANCODE_SEMICOLON)==BTN_CIRCLE);
+    assert(apply_button_map(&comma,"cross=Keypad 4",true)==1 && pressed_by(&comma,SDL_SCANCODE_KP_4)==BTN_CROSS);
     puts("PASS: pad and key maps");
 }
