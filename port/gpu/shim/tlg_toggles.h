@@ -90,6 +90,10 @@ enum : std::uint64_t {
     PipelinedCommands = 64, ///< SendCommand<_, true> runs in order on the draw recording thread
     ExactReadbackWaits = 128, ///< TextureCache resolve/cancel uses exact byte range
     GpuWriteSubresourceOff = 256, ///< #24: GPU writes into the middle of an image no longer dirty it
+    /// #89 root: a 3D volume requested at the address of a cached volume with other dimensions
+    /// reuses that volume (old: as a view when not larger in bytes, else expanded with a copy of
+    /// the old slices). New: the cached volume is replaced and the request built from memory.
+    Volume3DReuseOld = 512,
 };
 inline bool Disabled2(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations2, __ATOMIC_RELAXED) & bit) != 0;
