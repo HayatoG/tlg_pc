@@ -317,6 +317,11 @@ Uso: `TLG_<OPÇÃO>=valor ./run_tlg.sh`. Os padrões abaixo já estão em `port/
 | `TLG_GC_BUDGET_MB` | `5600` | orçamento do cache de texturas em MB (6 GB de VRAM); ex.: `7000` para 8 GB |
 | `TLG_UPSCALER` | `off` | `off`, `fsr3`, `taa`… (os upscalers do port de GoW3 causam tremor no TLG) |
 | `TLG_JITTER` / `TLG_OBJECT_MOTION` | `0` / `0` | jitter de câmera e motion vectors para upscalers temporais |
+| `TLG_ARENA_RELEASE` | `1` | devolve a memória de vídeo dos buffers quando o jogo desfaz o mapeamento; `0` = nunca |
+| `TLG_GC_LIVE_BUDGET` | `1` | em GPUs de mesa, o coletor de texturas segue o orçamento atual do driver (nunca abaixo dos limites iniciais) |
+| `TLG_GC_SMALL_AGE_MS` / `TLG_GC_SMALL_BYTES` | `2000` / `4096` | imagens minúsculas sem uso há mais que isso são liberadas (`0` na idade desliga) |
+| `TLG_GC_MIN_AGE_MS` / `TLG_GC_CRITICAL_AGE_MS` | `5000` / `1000` | o coletor poupa imagens usadas há menos que isso (a segunda vale com a memória crítica); `0` = regra antiga |
+| `TLG_RESIDENCY_GRANULE_MB` | `16` | memória de buffer residente em blocos desse tamanho (menos pedaços; o driver AMD no Windows falhava com ~2400); `0` = por bloco |
 | `TLG_PIPELINE_BINARIES` | `0` | cache `VK_KHR_pipeline_binary` (trava no NVIDIA 595) |
 | `TLG_FPS` | `30` | taxa de quadros: `30` (como no PS4), `60` ou `unlocked`; patches só no eboot 1.03, ver [60fps.md](60fps.md) |
 | `TLG_FRAME_STATS` | `1` | FPS e diagnóstico de engasgos no log a cada 5 s |
