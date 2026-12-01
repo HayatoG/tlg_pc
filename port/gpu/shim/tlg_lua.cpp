@@ -62,6 +62,21 @@ local function Feature(o,name,pct)
   if pct==0 and on then o.features='~'..name B.off[name]=true
   elseif pct>0 and B.off[name] then B.off[name]=nil if not on then o.features='|'..name end end
 end
+-- Brain room dome (s17_SentinelTower ST_010_BrainRoom): BrainControlExt heals the dome by
+-- darkDomeHealFastSpeed/SlowSpeed per frame, tuned for the PS4's 30 FPS, so at 60 FPS it grew back
+-- twice as fast (4x at 120). Scaled by the frame time to the 30 FPS pace, never above the game's
+-- own value. From tabnul/the-last-guardian-definitive#100 (commit 99f49e1).
+local DOME='F:game/stages/s17_SentinelTower/props/darkDome | EXT:BrainControlExt'
+local function Dome()
+  local okd,dt=pcall(MSC_GetGameDelta)
+  if not okd or type(dt)~='number' or dt<=0 then return end
+  B.domedt=(B.domedt or dt)*0.8+dt*0.2
+  local oko,o=pcall(MS.SearchObject,DOME)
+  if not oko or not o then return end
+  local pct=math.min(100,B.domedt*3000)
+  Scale(o,'domef','darkDomeHealFastSpeed',pct)
+  Scale(o,'domes','darkDomeHealSlowSpeed',pct)
+end
 local pp=FindObject('_default_env_pp')
 local cam=FindObject('_trico_camera')
 local cs=FindObject('_default_env_cs')
@@ -116,6 +131,7 @@ std::string SetChunk() {
                   s.chromatic.load() * 0.002, s.vignette.load() * 0.01, s.game_sharpen.load(),
                   s.lod.load());
     code += line;
+    code += "Dome()\n";
     if (subtitle_shift) {
         // Re-applied every tick: SubtitleSystem:Initialize resets it to (0, -OFFSET_Y).
         std::snprintf(line, sizeof(line),
