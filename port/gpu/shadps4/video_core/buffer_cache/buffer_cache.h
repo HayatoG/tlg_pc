@@ -177,6 +177,8 @@ private:
     void NoteGpuWriteForEager(VAddr addr, u64 size);
     void MarkEagerStale(VAddr addr, u64 size);
     void ApplyEagerSubtractsLocked();
+    /// tlg: forgets the eager copies of pages whose arena memory is released.
+    void DropEagerPages(VAddr addr, u64 size);
     std::mutex eager_mutex;
     std::map<VAddr, EagerPage> eager_pages;
     std::vector<VAddr> eager_free_offsets;

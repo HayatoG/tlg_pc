@@ -68,8 +68,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     if (const char* v = std::getenv("TLG_RESIDENCY_GRANULE_MB")) {
         residency_granule_bytes = std::strtoull(v, nullptr, 10) << 20;
     }
-    std::printf("GPU: buffer memory made resident in %llu MiB granules%s
-",
+    std::printf("GPU: buffer memory made resident in %llu MiB granules%s\n",
                 static_cast<unsigned long long>(residency_granule_bytes >> 20),
                 residency_granule_bytes ? "" : " (off, per block)");
     // tlg: TLG_MAX_BUFFER_MB lowers the driver's buffer size limit as the arenas see it
@@ -709,6 +708,20 @@ void BufferCache::NoteReadback(VAddr addr, u64 size) {
             break;
         }
         it->second = EagerPage{offset, 0, true, false, 0, 0, 0};
+    }
+    eager_count.store(static_cast<u32>(eager_pages.size()), std::memory_order_release);
+}
+
+void BufferCache::DropEagerPages(VAddr addr, u64 size) {
+    if (!eager_count.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock lock{eager_mutex};
+    ApplyEagerSubtractsLocked();
+    for (auto it = eager_pages.lower_bound(Common::AlignDown(addr, EagerPageSize));
+         it != eager_pages.end() && it->first < addr + size;) {
+        eager_free_offsets.push_back(it->second.offset);
+        it = eager_pages.erase(it);
     }
     eager_count.store(static_cast<u32>(eager_pages.size()), std::memory_order_release);
 }
@@ -1585,11 +1598,6 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     return true;
 }
 
-// boost small_vector has no std::erase_if.
-static void tlg_erase_if(auto& c, auto&& pred) {
-    c.erase(std::remove_if(c.begin(), c.end(), pred), c.end());
-}
-
 // tlg (issue #38): the sparse arenas grew to ~2.5 GB and never gave memory back. Release on
 // unmap (ReleaseMemory, @AjncSystem; default on and the device-lost fix, @Oussama268), from the
 // SotC port. Thanks! Cold eviction from the same port was removed again (#38): shaders reading
@@ -1619,11 +1627,16 @@ void BufferCache::ReleaseMemory(VAddr device_addr, u64 size) {
     // Work recorded before the unmap may still use this memory, and sparse binds are not
     // ordered against earlier submissions: finish that work before unbinding, or the GPU
     // touches unbound memory (device lost while loading). Unmaps are rare, the sync is cheap.
-    // tlg: the background readback copies on its own queue: land it too.
-    if (async_active) {
-        ResolveAsyncReadback(async_arena);
-    }
+    // tlg: a deferred readback of this range still in flight belongs to the mapping that is
+    // going away (the unmap already brought the guest its data): it is never applied, so it
+    // cannot overwrite what a new mapping of these addresses holds by then.
+    const VAddr release_start = first_block << block_shift;
+    const u64 release_size = (end_block - first_block) << block_shift;
+    MarkDeferredStale(release_start, release_size, false);
     scheduler.Finish();
+    SettleDeferredReadbacks(release_start, release_start + release_size);
+    // The same for the eager copies of these pages: their source loses its memory.
+    DropEagerPages(release_start, release_size);
     // The deferred operations Finish ran (fault buffer rebinds) may have bound more of the
     // range, and their binds must not share the unbind's sparse batch.
     collect();
@@ -1636,13 +1649,8 @@ void BufferCache::ReleaseMemory(VAddr device_addr, u64 size) {
     }
     UnbindResident(released);
     TlgStats::arena_released.fetch_add(bytes, std::memory_order_relaxed);
-    tlg_erase_if(hot_readbacks, [&](const HotReadback& hot) {
-        return hot.addr < (end_block << block_shift) &&
-               (first_block << block_shift) < hot.addr + hot.size;
-    });
     resident_ranges.Subtract(first_block, end_block);
-    gpu_modified_ranges.Subtract(first_block << block_shift,
-                                 (end_block - first_block) << block_shift);
+    gpu_modified_ranges.Subtract(release_start, release_size);
     // A bind of the same blocks (the guest maps them again) must not share the unbind's sparse
     // bind batch: binds of one range within a batch are not ordered.
     scheduler.Flush();
