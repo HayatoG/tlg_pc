@@ -317,6 +317,7 @@ Uso: `TLG_<OPÇÃO>=valor ./run_tlg.sh`. Os padrões abaixo já estão em `port/
 | `TLG_GC_BUDGET_MB` | `5600` | orçamento do cache de texturas em MB (6 GB de VRAM); ex.: `7000` para 8 GB |
 | `TLG_UPSCALER` | `off` | `off`, `fsr3`, `taa`… (os upscalers do port de GoW3 causam tremor no TLG) |
 | `TLG_JITTER` / `TLG_OBJECT_MOTION` | `0` / `0` | jitter de câmera e motion vectors para upscalers temporais |
+| `TLG_CACHE_FLUSH_ON_EXIT` | `1` | ao fechar a janela ou reiniciar, espera até 2 s as gravações pendentes do cache de shaders |
 | `TLG_PIPELINE_BINARIES` | `0` | cache `VK_KHR_pipeline_binary` (trava no NVIDIA 595) |
 | `TLG_FPS` | `30` | taxa de quadros: `30` (como no PS4), `60` ou `unlocked`; patches só no eboot 1.03, ver [60fps.md](60fps.md) |
 | `TLG_FRAME_STATS` | `1` | FPS e diagnóstico de engasgos no log a cada 5 s |
@@ -369,6 +370,15 @@ bytes antes de escrever: em outro eboot ficam desligados e o log diz `unavailabl
 | `TLG_READBACK_QUEUE` | `auto` | segunda fila para readbacks; em GPUs com uma única fila gráfica (AMD, Intel) usa uma fila de compute/transfer. `graphics` = comportamento antigo, `other`, `none` |
 | `TLG_TOGGLE_FILE`, 2ª máscara `256` | — | volta a ignorar escritas da GPU no meio de uma textura (iluminação errada) |
 | `TLG_TOGGLE_FILE`, 2ª máscara `512` | — | volta a reaproveitar um volume 3D de outras dimensões no mesmo endereço (cores erradas no Trico e nas paredes) |
+
+### Cache de shaders danificado
+
+Cada arquivo do cache (`user/cache/CUSA...-<chave>/`) termina com um checksum do conteúdo
+(`common/blob_seal.h`). Arquivo cortado, final que não chegou ao disco (zeros) ou bytes trocados contam
+como entrada danificada: o aquecimento segue sem ela, o log diz `Pipeline cache: N damaged entries,
+rebuilding it` e o cache é refeito. Antes, um registro danificado derrubava o jogo em toda partida até o
+cache ser apagado à mão. Caches de versões anteriores são refeitos uma vez. Teste:
+`cache-corruption-test`.
 
 Diagnóstico com o jogo aberto: `kill -USR1 <pid>` grava a pilha de todas as threads no log, e
 `scripts/watch_session.sh` faz isso sozinho quando o jogo fica 20 s sem frames.

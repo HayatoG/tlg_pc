@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/blob_seal.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/polyfill_thread.h"
@@ -15,17 +16,20 @@
 
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
+// spartanport: callbacks report write exceptions instead of hiding them in unused futures.
+#include <exception>
 #include <functional>
-#include <future>
 #include <mutex>
 #include <queue>
 
 namespace {
 
-std::mutex submit_mutex{};
-u32 num_requests{};
+// spartanport: one mutex guards queued and active writes, avoiding a racing request count.
 std::condition_variable_any request_cv{};
-std::queue<std::packaged_task<void()>> req_queue{};
+std::condition_variable idle_cv{};
+std::queue<std::function<void()>> req_queue{};
+bool io_busy{};
 std::mutex m_request{};
 
 mz_zip_archive zip_ar{};
@@ -116,33 +120,25 @@ std::filesystem::path GameCacheDir() {
 void ProcessIO(const std::stop_token& stoken) {
     Common::SetCurrentThreadName("shadPS4:PipelineCacheIO");
 
-    while (!stoken.stop_requested()) {
+    // spartanport: a stop drains accepted writes; idle includes the callback currently running.
+    for (;;) {
+        std::function<void()> request;
         {
-            std::unique_lock lk{submit_mutex};
-            Common::CondvarWait(request_cv, lk, stoken, [&] { return num_requests; });
-        }
-
-        if (stoken.stop_requested()) {
-            break;
-        }
-
-        while (num_requests) {
-            std::packaged_task<void()> request{};
-            {
-                std::scoped_lock lock{m_request};
-                if (req_queue.empty()) {
-                    continue;
-                }
-                request = std::move(req_queue.front());
-                req_queue.pop();
+            std::unique_lock lk{m_request};
+            io_busy = false;
+            idle_cv.notify_all();
+            Common::CondvarWait(request_cv, lk, stoken, [&] { return !req_queue.empty(); });
+            if (req_queue.empty()) {
+                return;
             }
-
-            if (request.valid()) {
-                request();
-                request.get_future().wait();
-            }
-
-            --num_requests;
+            request = std::move(req_queue.front());
+            req_queue.pop();
+            io_busy = true;
+        }
+        try {
+            request();
+        } catch (const std::exception& e) {
+            LOG_ERROR(Render, "Cache write failed: {}", e.what());
         }
     }
 }
@@ -194,8 +190,13 @@ void DataBase::Open() {
         MigrateLegacyCache(cache_path);
         PruneOtherRevisions(cache_path);
 #endif
-        if (!std::filesystem::exists(cache_path)) {
-            std::filesystem::create_directories(cache_path);
+        // spartanport: disable caching on directory errors so startup does not throw.
+        std::error_code error;
+        std::filesystem::create_directories(cache_path, error);
+        if (error) {
+            LOG_WARNING(Render, "Shader cache unavailable at {}: {}", cache_path.string(),
+                        error.message());
+            return;
         }
     }
 
@@ -220,10 +221,20 @@ void DataBase::Close() {
     LOG_INFO(Render, "Cache dumped");
 }
 
+// spartanport: bound exit waits without joining a worker that may be blocked on disk IO.
+bool DataBase::Flush(std::chrono::milliseconds timeout) {
+    if (!IsOpened()) {
+        return true;
+    }
+    std::unique_lock lk{m_request};
+    return idle_cv.wait_for(lk, timeout, [] { return req_queue.empty() && !io_busy; });
+}
+
 template <typename T>
 bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector<T>&& v) {
     {
-        auto request = std::packaged_task<void()>{[=]() {
+        // spartanport: move the payload into the queue to avoid copying it on the GPU thread.
+        std::function<void()> request = [type, path_ = std::move(path_), v = std::move(v)]() {
             auto path{path_};
             path.replace_extension(GetBlobFileExtension(type));
             if (EmulatorSettings.IsPipelineCacheArchived()) {
@@ -235,33 +246,44 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
                 }
             } else {
                 // tlg: write beside and rename into place, so a game that ends during the
-                // write (the queue is not drained at exit) never leaves a truncated blob that
+                // write (an exit flush may time out) never leaves a truncated blob that
                 // the next start would load.
                 using namespace Common::FS;
                 auto temp{path};
                 temp += ".tmp";
+                const auto sealed = Serialization::Sealed(v.data(), v.size() * sizeof(T));
                 {
                     const auto file = IOFile{temp, FileAccessMode::Create};
-                    if (!file.IsOpen() || file.Write(v) != v.size()) {
+                    if (!file.IsOpen() || file.Write(sealed) != sealed.size()) {
                         return;
                     }
                 }
                 std::error_code error;
                 std::filesystem::rename(temp, path, error);
             }
-        }};
+        };
         std::scoped_lock lock{m_request};
         req_queue.emplace(std::move(request));
     }
 
-    std::scoped_lock lk{submit_mutex};
-    ++num_requests;
+    // spartanport: queue insertion and the worker predicate now share m_request.
     request_cv.notify_one();
     return true;
 }
 
+/// False when the file does not carry its checksum: `data` is then empty.
+bool ReadSealed(const Common::FS::IOFile& file, std::vector<u8>& data) {
+    data.resize(file.GetSize());
+    if (file.Read(data) != data.size()) {
+        data.clear();
+        return false;
+    }
+    return Serialization::Unseal(data);
+}
+
 template <typename T>
-void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v) {
+void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v,
+                std::atomic<u32>& damaged) {
     using namespace Common::FS;
     path.replace_extension(GetBlobFileExtension(type));
     if (EmulatorSettings.IsPipelineCacheArchived()) {
@@ -276,9 +298,21 @@ void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v) {
         v.resize(stat.m_uncomp_size / sizeof(T));
         mz_zip_reader_extract_to_mem(&zip_ar, index, v.data(), stat.m_uncomp_size, 0);
     } else {
+        // spartanport: clear failed loads so partial words and short reads remain cache misses.
+        v.clear();
         const auto file = IOFile{path, FileAccessMode::Read};
-        v.resize(file.GetSize() / sizeof(T));
-        file.Read(v);
+        if (!file.IsOpen()) {
+            return;
+        }
+        std::vector<u8> data;
+        if (!ReadSealed(file, data) || data.size() % sizeof(T) != 0) {
+            damaged.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        v.resize(data.size() / sizeof(T));
+        if (!data.empty()) {
+            std::memcpy(v.data(), data.data(), data.size());
+        }
     }
 }
 
@@ -309,7 +343,7 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u8>& dat
 
     auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return LoadVector(type, path, data);
+    return LoadVector(type, path, data, damaged);
 }
 
 void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& data) {
@@ -319,7 +353,7 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& da
 
     auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return LoadVector(type, path, data);
+    return LoadVector(type, path, data, damaged);
 }
 
 size_t DataBase::CountBlobs(BlobType type) {
@@ -371,8 +405,12 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
                 using namespace Common::FS;
                 const auto& file = IOFile{file_name, FileAccessMode::Read};
                 if (file.IsOpen()) {
-                    std::vector<u8> data(file.GetSize());
-                    file.Read(data);
+                    // tlg: a damaged record is still handed over, empty: the caller counts it
+                    // as read (the warm-up's progress) and fails to parse it.
+                    std::vector<u8> data;
+                    if (!ReadSealed(file, data)) {
+                        damaged.fetch_add(1, std::memory_order_relaxed);
+                    }
                     func(std::move(data));
                 }
             }
@@ -391,7 +429,10 @@ void DataBase::Clear() {
             ++removed;
         }
     }
-    LOG_WARNING(Render, "Pipeline cache cleared ({} files): it is rebuilt for this build", removed);
+    if (removed) {
+        LOG_WARNING(Render, "Pipeline cache cleared ({} files): it is rebuilt for this build",
+                    removed);
+    }
 }
 
 void DataBase::FinishPreload() {

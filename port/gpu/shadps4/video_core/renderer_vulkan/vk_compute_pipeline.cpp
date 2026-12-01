@@ -101,7 +101,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
     // Runs on the compiler threads too: it only uses what stays fixed after construction and
     // the layout, which the destructor keeps alive until the build is done. Returns no pipeline
     // when one may only come from the driver's cache and it isn't there.
-    const auto create = [&instance, module, layout = *pipeline_layout, debug_str](
+    const auto create = [&instance, module, layout = *pipeline_layout, debug_str, preloading](
                             vk::PipelineCache cache,
                             vk::PipelineCreateFlags flags) -> vk::UniquePipeline {
         const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size_ci = {
@@ -130,6 +130,11 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         }
         if (created.result == vk::Result::ePipelineCompileRequired &&
             (flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired)) {
+            return {};
+        }
+        if (preloading && created.result != vk::Result::eSuccess) {
+            LOG_WARNING(Render_Vulkan, "tlg: the driver refused cached compute pipeline {}: {}",
+                        debug_str, vk::to_string(created.result));
             return {};
         }
         ASSERT_MSG(created.result == vk::Result::eSuccess, "Failed to create compute pipeline: {}",

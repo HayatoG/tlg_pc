@@ -39,6 +39,33 @@ static constexpr u32 PipelineKeyVersion = 5u; // tlg: Info layout (ImageResource
 
 namespace Vulkan {
 
+namespace {
+// bbport (skuza-oss/bloodborne_pc): the cache's header is a tag and the versions above; the device
+// profile follows. A cache with other versions, another profile or no header is rebuilt whole:
+// metadata and SPIR-V share permutation indices, so blobs of two builds side by side could pair a
+// valid metadata entry with the other build's binary.
+constexpr std::array<u32, 4> CacheVersions{0x544c4743u, Serialization::ShaderBinaryVersion,
+                                           Serialization::ShaderMetaVersion,
+                                           Serialization::PipelineKeyVersion};
+constexpr size_t CacheHeaderSize = sizeof(CacheVersions);
+
+// bbport: SPIR-V starts with its magic number and a 5-word header; anything else is a damaged
+// file (a crash or a power loss while it was written) the driver must not see. A module the
+// driver rejects is a damaged entry too. Both throw: the warm-up counts them and rebuilds the
+// cache instead of stopping the game at every start.
+vk::ShaderModule CreateCachedModule(const std::vector<u32>& spv, vk::Device device) {
+    if (spv.size() < 5 || spv[0] != 0x07230203u) {
+        throw Serialization::CorruptData{};
+    }
+    auto [result, module] = device.createShaderModule(
+        {.codeSize = spv.size() * sizeof(u32), .pCode = spv.data()});
+    if (result != vk::Result::eSuccess) {
+        throw Serialization::CorruptData{};
+    }
+    return module;
+}
+} // namespace
+
 namespace PipelineBinaryCache {
 bool ValidKey(const Key& key) {
     return !key.empty() && key.size() <= VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR;
@@ -702,6 +729,10 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
             auto pipeline = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap,
                                                               profile, *pipeline_cache, key, *info,
                                                               module, sdata, true);
+            // spartanport: leave a null reservation so the failed-slot sweep can remove it.
+            if (!pipeline->IsValid()) {
+                return false;
+            }
             std::scoped_lock lock{warmup_results_mutex};
             warmup_compute.emplace_back(key, std::move(pipeline));
             return true;
@@ -715,6 +746,11 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
     sel.infos.fill(nullptr);
     sel.modules.fill(nullptr);
 
+    // spartanport: drop refused preload entries so runtime can retry with the live shaders.
+    if (!warmup_pool && !it.value()->IsValid()) {
+        compute_pipelines.erase(compute_key);
+        return false;
+    }
     return true;
 }
 
@@ -793,6 +829,10 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
             auto pipeline = std::make_unique<GraphicsPipeline>(
                 instance, scheduler, desc_heap, profile, key, *pipeline_cache, infos,
                 runtime_infos, fetch, modules, sdata, true);
+            // spartanport: an invalid object would survive the null-slot sweep and be reused.
+            if (!pipeline->IsValid()) {
+                return false;
+            }
             std::scoped_lock lock{warmup_results_mutex};
             warmup_graphics.emplace_back(key, std::move(pipeline));
             return true;
@@ -807,6 +847,11 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
     sel.modules.fill(nullptr);
     sel.fetch_shader.reset();
 
+    // spartanport: a refused preload must not become a usable cache entry.
+    if (!warmup_pool && !it.value()->IsValid()) {
+        graphics_pipelines.erase(sel.graphics_key);
+        return false;
+    }
     return true;
 }
 
@@ -834,7 +879,12 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
 
     auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
     if (new_program) {
-        module = CompileSPV(spv, instance.GetDevice());
+        try {
+            module = CreateCachedModule(spv, instance.GetDevice());
+        } catch (...) {
+            program_cache.erase(it_pgm); // no empty program left behind
+            throw;
+        }
         it_pgm.value() = std::move(program);
     } else {
         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
@@ -852,7 +902,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             }
             module = it->module;
         } else {
-            module = CompileSPV(spv, instance.GetDevice());
+            module = CreateCachedModule(spv, instance.GetDevice());
         }
     }
     it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx);
@@ -874,38 +924,58 @@ bool PipelineCache::CheckCacheProfile() {
     std::vector<u8> profile_data{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
     if (profile_data.empty()) {
+        // tlg: no profile, or a damaged one: whatever else the folder holds is of unknown origin.
+        Storage::DataBase::Instance().Clear();
+        Storage::DataBase::Instance().TakeDamaged();
         Storage::DataBase::Instance().FinishPreload();
 
-        profile_data.resize(sizeof(profile));
-        std::memcpy(profile_data.data(), &profile, sizeof(profile));
-        Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
-                                           std::move(profile_data));
+        SaveCacheHeader();
         OnColdCache();
         return false;
     }
-    if (profile_data.size() != sizeof(Shader::Profile)) {
-        LOG_WARNING(Render, "Pipeline cache profile has unexpected size ({} != {})",
-                    profile_data.size(), sizeof(Shader::Profile));
+    bool compatible = profile_data.size() == CacheHeaderSize + sizeof(Shader::Profile) &&
+                      std::memcmp(profile_data.data(), CacheVersions.data(), CacheHeaderSize) == 0;
+    if (compatible) {
+        Shader::Profile cached_profile{};
+        std::memcpy(&cached_profile, profile_data.data() + CacheHeaderSize, sizeof(cached_profile));
+        compatible = cached_profile == profile;
     }
-    Shader::Profile cached_profile{};
-    if (profile_data.size() == sizeof(Shader::Profile)) {
-        std::memcpy(&cached_profile, profile_data.data(), sizeof(cached_profile));
-    }
-    if (profile_data.size() != sizeof(Shader::Profile) || cached_profile != profile) {
+    if (!compatible) {
         // tlg: upstream closed the cache for the session here, so it was never rewritten
         // and every later session compiled every shader again (stutters on each new area).
         // Start a fresh cache for this build and GPU instead.
-        LOG_WARNING(Render, "Pipeline cache isn't compatible with current system: rebuilding it");
+        LOG_WARNING(Render,
+                    "Pipeline cache isn't compatible with current build/system: rebuilding it");
         Storage::DataBase::Instance().Clear();
         Storage::DataBase::Instance().FinishPreload();
-        profile_data.resize(sizeof(profile));
-        std::memcpy(profile_data.data(), &profile, sizeof(profile));
-        Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
-                                           std::move(profile_data));
+        SaveCacheHeader();
         OnColdCache();
         return false;
     }
     return true;
+}
+
+void PipelineCache::SaveCacheHeader() {
+    std::vector<u8> data(CacheHeaderSize + sizeof(profile));
+    std::memcpy(data.data(), CacheVersions.data(), CacheHeaderSize);
+    std::memcpy(data.data() + CacheHeaderSize, &profile, sizeof(profile));
+    Storage::DataBase::Instance().Save(Storage::BlobType::ShaderProfile, "profile",
+                                       std::move(data));
+}
+
+// bbport: a damaged entry (cut short by a crash or a power loss, or rejected by the driver) used
+// to stop the game at every start until the cache was deleted by hand. The entries that loaded
+// stay in use this session; the store is cleared so the next start rebuilds it clean.
+void PipelineCache::RebuildIfDamaged(u32 failed_builds) {
+    const u32 damaged = cache_damaged.exchange(0, std::memory_order_relaxed) + failed_builds +
+                        Storage::DataBase::Instance().TakeDamaged();
+    if (!damaged) {
+        return;
+    }
+    LOG_WARNING(Render, "Pipeline cache: {} damaged entries, rebuilding it", damaged);
+    std::printf("Pipeline cache: %u damaged entries, rebuilding it\n", damaged);
+    Storage::DataBase::Instance().Clear();
+    SaveCacheHeader();
 }
 
 // tlg: with background compilation, a draw whose pipeline is still compiling is skipped. On the
@@ -930,6 +1000,7 @@ void PipelineCache::WarmUp(const std::function<void(u32, u32)>& progress) {
 
     u32 num_pipelines{};
     u32 num_total_pipelines{};
+    u32 warmup_failed{};
     const u32 expected =
         u32(Storage::DataBase::Instance().CountBlobs(Storage::BlobType::PipelineKey));
     const auto started = std::chrono::steady_clock::now();
@@ -955,24 +1026,32 @@ void PipelineCache::WarmUp(const std::function<void(u32, u32)>& progress) {
             Serialization::Archive ar{std::move(data)};
             Serialization::Reader pldata{ar};
 
-            u32 version{};
-            pldata.Read(version);
-            if (version != Serialization::PipelineKeyVersion) {
-                return;
-            }
+            // spartanport: skip damaged keys/metas and clear partial stage selections for retry.
+            try {
+                u32 version{};
+                pldata.Read(version);
+                if (version != Serialization::PipelineKeyVersion) {
+                    return;
+                }
 
-            u32 is_compute{};
-            pldata.Read(is_compute);
+                u32 is_compute{};
+                pldata.Read(is_compute);
 
-            bool result{};
-            if (is_compute) {
-                result = LoadComputePipeline(ar);
-            } else {
-                result = LoadGraphicsPipeline(ar);
-            }
+                bool result{};
+                if (is_compute) {
+                    result = LoadComputePipeline(ar);
+                } else {
+                    result = LoadGraphicsPipeline(ar);
+                }
 
-            if (result) {
-                ++num_pipelines;
+                if (result) {
+                    ++num_pipelines;
+                }
+            } catch (const std::exception&) {
+                cache_damaged.fetch_add(1, std::memory_order_relaxed);
+                sel.infos.fill(nullptr);
+                sel.modules.fill(nullptr);
+                sel.fetch_shader.reset();
             }
         });
 
@@ -986,16 +1065,18 @@ void PipelineCache::WarmUp(const std::function<void(u32, u32)>& progress) {
         for (auto& [key, pipeline] : warmup_compute) {
             compute_pipelines[key] = std::move(pipeline);
         }
-        for (auto it = graphics_pipelines.begin(); it != graphics_pipelines.end();) {
-            it = it->second ? std::next(it) : graphics_pipelines.erase(it);
-        }
-        for (auto it = compute_pipelines.begin(); it != compute_pipelines.end();) {
-            it = it->second ? std::next(it) : compute_pipelines.erase(it);
-        }
         num_pipelines -= pool->failed;
+        warmup_failed = pool->failed;
         warmup_graphics.clear();
         warmup_compute.clear();
         pool.reset();
+    }
+    // spartanport: discard failed serial reservations too so runtime can rebuild their pipelines.
+    for (auto it = graphics_pipelines.begin(); it != graphics_pipelines.end();) {
+        it = it->second ? std::next(it) : graphics_pipelines.erase(it);
+    }
+    for (auto it = compute_pipelines.begin(); it != compute_pipelines.end();) {
+        it = it->second ? std::next(it) : compute_pipelines.erase(it);
     }
     std::printf("Pipeline warm-up: %u of %u pipelines in %.2f s (%u threads)\n", num_pipelines,
                 num_total_pipelines,
@@ -1007,6 +1088,7 @@ void PipelineCache::WarmUp(const std::function<void(u32, u32)>& progress) {
         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
                     num_total_pipelines - num_pipelines);
     }
+    RebuildIfDamaged(warmup_failed);
 
     Storage::DataBase::Instance().FinishPreload();
 }
@@ -1094,7 +1176,15 @@ bool PipelineCache::StartBackgroundWarmUp() {
         warm.total = u32(db.CountBlobs(Storage::BlobType::PipelineKey));
         db.ForEachBlob(
             Storage::BlobType::PipelineKey,
-            [&](std::vector<u8>&& data) { ReadWarmEntry(warm, std::move(data)); },
+            [&](std::vector<u8>&& data) {
+                // spartanport: skip damaged records individually so the reader job keeps going.
+                try {
+                    ReadWarmEntry(warm, std::move(data));
+                } catch (const std::exception&) {
+                    warm.done.fetch_add(1, std::memory_order_relaxed);
+                    cache_damaged.fetch_add(1, std::memory_order_relaxed);
+                }
+            },
             [&] { return warm.stopping.load(std::memory_order_relaxed); });
         warm.stages.clear();
         warm.reader_ns = ElapsedNs(reader_started);
@@ -1140,7 +1230,8 @@ void PipelineCache::ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data
         if (!hashes[i]) {
             continue;
         }
-        auto& stage = warm.stages[hashes[i]];
+        // spartanport: keep failed parses out of the shared stage cache for later records.
+        auto stage = warm.stages[hashes[i]];
         if (!stage) {
             stage = std::make_shared<WarmStage>();
             stage->device = instance.GetDevice();
@@ -1161,7 +1252,7 @@ void PipelineCache::ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data
                             spv);
                     if (!spv.empty()) {
                         const auto module_started = std::chrono::steady_clock::now();
-                        stage->module = CompileSPV(spv, stage->device);
+                        stage->module = CreateCachedModule(spv, stage->device);
                         module_time = ElapsedNs(module_started);
                         warm.module_ns += module_time;
                         ++warm.modules;
@@ -1172,6 +1263,7 @@ void PipelineCache::ReadWarmEntry(BackgroundWarmup& warm, std::vector<u8>&& data
             if (!stage->module) {
                 stage->merged = true; // unusable: info stays null
             }
+            warm.stages[hashes[i]] = stage;
         }
         entry.stages[i] = stage;
     }
@@ -1300,10 +1392,19 @@ void PipelineCache::PumpWarmUp() {
                 built.compute = std::make_unique<ComputePipeline>(
                     instance, scheduler, desc_heap, profile, *pipeline_cache, compute_key,
                     *infos[0], modules[0], compute_data, true);
+                // spartanport: count refused background builds as failures and keep them
+                // unpublished.
+                if (!built.compute->IsValid()) {
+                    return false;
+                }
             } else {
                 built.graphics = std::make_unique<GraphicsPipeline>(
                     instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
                     no_runtime_infos, fetch, modules, sdata, true);
+                // spartanport: leave a refused background graphics build out of the ready queue.
+                if (!built.graphics->IsValid()) {
+                    return false;
+                }
             }
             warm.built.Push(std::move(built));
             return true;
@@ -1353,6 +1454,7 @@ void PipelineCache::PumpWarmUp() {
     // The idle threads stay parked (StopWarmUp).
     warm.finished = true;
     TlgOverlay::SetBackgroundLoading(0, 0);
+    RebuildIfDamaged(warm.pool->failed);
     Storage::DataBase::Instance().FinishPreload();
 }
 
@@ -1432,6 +1534,11 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
     srt.Read(this, sizeof(*this));
 
     if (walker_func_size) {
+        // spartanport: reject truncated walker code before registering bytes beyond the record.
+        if (walker_func_size > ar.Remaining()) {
+            walker_func = nullptr;
+            throw Serialization::CorruptData{};
+        }
         walker_func = RegisterWalkerCode(ar.CurrPtr(), walker_func_size);
         ar.Advance(walker_func_size);
     }

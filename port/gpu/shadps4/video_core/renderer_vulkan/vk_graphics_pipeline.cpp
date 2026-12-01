@@ -435,6 +435,11 @@ GraphicsPipeline::GraphicsPipeline(
     auto [pipeline_result, pipe] =
         CreateCachedGraphicsPipeline(device, pipeline_cache, pipeline_info, key,
                                      instance.GetPipelineBinaryGlobalKey(), binary_directory);
+    if (preloading && pipeline_result != vk::Result::eSuccess) {
+        LOG_WARNING(Render_Vulkan, "tlg: the driver refused cached graphics pipeline {}: {}",
+                    debug_str, vk::to_string(pipeline_result));
+        return;
+    }
     ASSERT_MSG(pipeline_result == vk::Result::eSuccess, "Failed to create graphics pipeline: {}",
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
@@ -449,6 +454,12 @@ GraphicsPipeline::GraphicsPipeline(
         auto [square_result, square] =
             CreateCachedGraphicsPipeline(device, pipeline_cache, square_info, key,
                                          instance.GetPipelineBinaryGlobalKey(), binary_directory);
+        if (preloading && square_result != vk::Result::eSuccess) {
+            LOG_WARNING(Render_Vulkan, "tlg: the driver refused cached squaring pipeline {}: {}",
+                        debug_str, vk::to_string(square_result));
+            pipeline.reset(); // the draw needs both passes
+            return;
+        }
         ASSERT_MSG(square_result == vk::Result::eSuccess,
                    "Failed to create the squaring pipeline: {}", vk::to_string(square_result));
         square_pipeline = std::move(square);
