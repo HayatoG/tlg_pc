@@ -144,6 +144,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.dlaa = i != 0;
     } else if (key == "level_select") {
         v.level_select = i != 0;
+    } else if (key == "credits_fps") {
+        v.credits_fps = i == 0 ? 0 : i == 60 ? 60 : 30;
     } else if (key == "bridge_fix") {
         v.bridge_fix = i != 0;
     } else if (key == "hide_button_hints") {
@@ -280,6 +282,7 @@ void Load() {
         {"TLG_MOUSE_ACCEL", "mouse_accel"},          {"TLG_MOUSE_DEADZONE", "mouse_deadzone"},
         {"TLG_SMAA", "smaa"},                        {"TLG_DLAA", "dlaa"},
         {"TLG_LEVEL_SELECT", "level_select"},        {"TLG_BRIDGE_FIX", "bridge_fix"},
+        {"TLG_CREDITS_FPS", "credits_fps"},
         {"TLG_HIDE_BUTTON_HINTS", "hide_button_hints"},
         {"TLG_CAS", "cas"},                          {"TLG_COLOR_ADJUST", "color_adjust"},
         {"TLG_HDR", "hdr"},
@@ -438,6 +441,7 @@ void Save() {
                  int(v.dlaa.load()),v.shadow_scale.load(), int(v.smaa.load()), int(v.cas.load()), v.cas_strength.load(),
                  int(v.color_adjust.load()), v.brightness.load(), v.contrast.load(),
                  v.saturation.load(), v.color_gamma.load());
+    std::fprintf(file, "credits_fps=%d\n", v.credits_fps.load());
     std::fprintf(file, "level_select=%d\nbridge_fix=%d\nhide_button_hints=%d\n",
                   int(v.level_select.load()), int(v.bridge_fix.load()),
                   int(v.hide_button_hints.load()));

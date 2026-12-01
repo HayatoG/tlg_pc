@@ -73,6 +73,11 @@ struct Values {
     std::atomic<int> display_mode{0};
     std::atomic<bool> vsync{true};
     std::atomic<int> fps_limit{0};
+    /// The end credits' frame rate above 30 FPS (tlg.ini credits_fps, TLG_CREDITS_FPS): 30 as on
+    /// PS4 (default), 60, or 0 for no limit of their own.
+    std::atomic<int> credits_fps{30};
+    /// Not a setting: the temporary frame limit the scripts ask for (tlg_frame_cap.h), 0 = none.
+    std::atomic<std::uint32_t> script_fps_cap{0};
     std::atomic<bool> async_shaders{false};
     std::atomic<bool> fsr1{false};
     std::atomic<bool> rcas{true};

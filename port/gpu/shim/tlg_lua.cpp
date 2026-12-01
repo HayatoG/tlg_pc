@@ -3,6 +3,7 @@
 // install_lua_hook). utils.lua gets a tick that loads "--TLGSET" every 15 frames; that chunk
 // is replaced by code applying the Effects settings to the game's post-process objects, so
 // menu changes apply live. "--TLGLOG <text>" chunks print <text> (data out of Lua).
+#include "tlg_frame_cap.h"
 #include "tlg_settings.h"
 #include <cctype>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -183,17 +185,100 @@ ControllerMenu.Hide = function() hide() luaCommand("trico resume") end
 end
 )";
 
-/// True for game/scripts/guide/GuideSystem.lua, whatever the case of the name.
-bool IsGuideSystem(std::string_view name) {
-    static constexpr std::string_view File = "scripts/guide/guidesystem.lua";
-    if (name.size() < File.size()) {
+/// True when the chunk name ends with `file` (given in lower case), whatever the case of the name:
+/// it differs between the archives.
+bool IsFile(std::string_view name, std::string_view file) {
+    if (name.size() < file.size()) {
         return false;
     }
-    name.remove_prefix(name.size() - File.size());
-    for (size_t i = 0; i < File.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(name[i])) != File[i]) {
+    name.remove_prefix(name.size() - file.size());
+    for (size_t i = 0; i < file.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(name[i])) != file[i]) {
             return false;
         }
+    }
+    return true;
+}
+
+/// True for game/scripts/guide/GuideSystem.lua.
+bool IsGuideSystem(std::string_view name) {
+    return IsFile(name, "scripts/guide/guidesystem.lua");
+}
+
+// The temporary frame limit (tlg_frame_cap.h). The scripts report to the shim with marker chunks:
+// "--TLGSPEED 1|0" (a wrapped MS.SetGameSpeed below 1 or not), "--TLGMISSION <stage> <scene>" and
+// "--TLGDEMO <cutscene> <state>".
+std::mutex cap_mutex;
+TlgFrameCap::State cap_state;
+
+/// Applies one marker and publishes the limit; logs each change of the limit.
+template <typename Event>
+void CapEvent(Event&& event) {
+    auto& s = TlgSettings::Get();
+    std::scoped_lock lock{cap_mutex};
+    event(cap_state);
+    const std::uint32_t cap = cap_state.Limit(s.credits_fps);
+    if (s.script_fps_cap.exchange(cap) != cap && s.applied_engine_fps > 30) {
+        if (cap) {
+            std::printf("Lua: frame limit %u FPS (%s)\n", cap,
+                        cap_state.credits ? "credits" : "bridge slow motion");
+        } else {
+            std::printf("Lua: frame limit of the scripts ends\n");
+        }
+        std::fflush(stdout);
+    }
+}
+
+/// True when `chunk` is the marker `prefix`; its argument then went to `apply`.
+template <typename Apply>
+bool Marker(std::string_view chunk, std::string_view prefix, Apply&& apply) {
+    if (!chunk.starts_with(prefix)) {
+        return false;
+    }
+    const std::string_view argument = chunk.substr(prefix.size());
+    CapEvent([&](TlgFrameCap::State& state) { apply(state, argument); });
+    return true;
+}
+
+/// MS.SetGameSpeed with a report to the shim; the bridge stages call this instead.
+constexpr std::string_view SpeedWrapper =
+    "local function _TLGSGS(v,t) local f=(loadstring or load)("
+    "'--TLGSPEED '..((tonumber(v) or 1)<1 and '1' or '0')) if f then f() end"
+    " return MS.SetGameSpeed(v,t) end ";
+
+/// TLG_SLOW_MOTION=skip: the bridge slow motions are left out instead of capped at 30 FPS.
+bool SkipSlowMotion() {
+    static const bool skip = [] {
+        const char* env = std::getenv("TLG_SLOW_MOTION");
+        return env && std::strcmp(env, "skip") == 0;
+    }();
+    return skip;
+}
+
+/// common/MissionScript.lua: reports every mission scene entered and every cutscene state.
+bool SceneMarkers(std::string& patched) {
+    static constexpr std::string_view DemoEvent =
+        "function MS_DemoRoot_NextState(ext, act, id, sender, param)";
+    static constexpr std::string_view SceneCall =
+        "function MSCore_L_CallState(func, stage, state, et)";
+    const size_t demo = patched.find(DemoEvent);
+    const size_t scene = patched.find(SceneCall);
+    if (demo == std::string::npos || scene == std::string::npos) {
+        return false;
+    }
+    static constexpr std::string_view DemoLog =
+        " do local f=(loadstring or load)('--TLGDEMO '..tostring(sender)..' '..tostring(param))"
+        " if f then f() end end";
+    static constexpr std::string_view SceneLog =
+        " if func=='onEnter' then local f=(loadstring or load)('--TLGMISSION '"
+        "..tostring(stage)..' '..tostring(state)) if f then f() end end";
+    // The later one first, so the earlier position stays valid.
+    if (demo > scene) {
+        patched.insert(demo + DemoEvent.size(), DemoLog);
+        patched.insert(scene + SceneCall.size(), SceneLog);
+    } else {
+        patched.insert(scene + SceneCall.size(), SceneLog);
+        patched.insert(demo + DemoEvent.size(), DemoLog);
     }
     return true;
 }
@@ -268,33 +353,64 @@ bool GameEdits(std::string& patched, std::string_view name) {
         }
         return false;
     }
-    // Bridge fix (setting bridge_fix): the GoldHEN "Collapsing Bridge Freeze Fix". The slow
-    // motion while the bridge in the pit collapses can leave the game frozen; skip it.
-    static constexpr std::string_view SlowMotion = "MS.SetGameSpeed(0.10, 0.2)";
-    if (s.bridge_fix && name == "data_trico/game/scripts/stages/s10_Pit/missionScript.lua") {
-        const size_t at = patched.find(SlowMotion);
+    if (IsFile(name, "scripts/common/missionscript.lua")) {
+        return SceneMarkers(patched);
+    }
+    // The pit bridge (s10, cutscene pi_160_p04_A): its slow motion can leave the game frozen
+    // above 30 FPS. Setting bridge_fix (the GoldHEN "Collapsing Bridge Freeze Fix" by illusionyy
+    // and DanielSvoboda) or TLG_SLOW_MOTION=skip leaves it out; otherwise, above 30 FPS, it runs
+    // capped at 30 until the cutscene ends. Only the call that starts it is wrapped.
+    static constexpr std::string_view PitSlowMotion = "MS.SetGameSpeed(0.10, 0.2)";
+    if (name == "data_trico/game/scripts/stages/s10_Pit/missionScript.lua") {
+        const size_t at = patched.find(PitSlowMotion);
         if (at == std::string::npos) {
             return false;
         }
-        patched.insert(at, "--");
+        const bool fast = s.applied_engine_fps.load() > 30;
+        if (s.bridge_fix || (fast && SkipSlowMotion())) {
+            patched.insert(at, "--");
+            std::printf("Lua: bridge fix (slow motion skipped)\n");
+            return true;
+        }
+        if (!fast) {
+            return false;
+        }
+        patched.replace(at, std::string_view("MS.SetGameSpeed(").size(), "_TLGSGS(");
+        patched.insert(0, SpeedWrapper);
+        std::printf("Lua: pit bridge slow motion capped at 30 FPS\n");
         return true;
     }
-    // Tail catch fix: the same freeze on the falling bridge (s06_FallingBridge, mission
-    // FB_e02_Demo_003, cutscenes fb_050 action_3 + fb_110 action_1, issue #39). The jump to
-    // Trico's tail starts slow motion (15%); above 30 FPS it is choppy and the catch can be
-    // missed, so the game waits forever. Skipped only when the engine runs above 30 FPS (60 or
-    // unlocked); at 30 the original slow motion stays (smooth there, no freeze).
-    static constexpr std::string_view TailJump = "game/stages/s06_FallingBridge/demo/fb_110', 'action_1')";
-    static constexpr std::string_view TailSlowMotion = "MS.SetGameSpeed(0.15, 0.25)";
+    // The falling bridge (s06, mission FB_e02_Demo_003): the jump to Trico's tail starts a slow
+    // motion that only works at 30 FPS (above it the catch can be missed and the game waits
+    // forever). Above 30 FPS every SetGameSpeed of this script reports, and the frame rate stays
+    // at 30 while the speed is below 1. TLG_SLOW_MOTION=skip leaves the tail slow motion out.
     if (s.applied_engine_fps.load() > 30 &&
         name == "data_trico/game/scripts/stages/s06_FallingBridge/missionScript.lua") {
-        const size_t jump = patched.find(TailJump);
-        const size_t at = jump == std::string::npos ? jump : patched.find(TailSlowMotion, jump);
-        if (at == std::string::npos) {
+        if (SkipSlowMotion()) {
+            static constexpr std::string_view TailJump =
+                "game/stages/s06_FallingBridge/demo/fb_110', 'action_1')";
+            static constexpr std::string_view TailSlowMotion = "MS.SetGameSpeed(0.15, 0.25)";
+            const size_t jump = patched.find(TailJump);
+            const size_t at =
+                jump == std::string::npos ? jump : patched.find(TailSlowMotion, jump);
+            if (at == std::string::npos) {
+                return false;
+            }
+            patched.insert(at, "--");
+            std::printf("Lua: tail catch fix (slow motion skipped)\n");
+            return true;
+        }
+        static constexpr std::string_view Call = "MS.SetGameSpeed(";
+        size_t calls = 0;
+        for (size_t at = patched.find(Call); at != std::string::npos; at = patched.find(Call, at)) {
+            patched.replace(at, Call.size(), "_TLGSGS(");
+            ++calls;
+        }
+        if (!calls) {
             return false;
         }
-        patched.insert(at, "--");
-        std::printf("Lua: tail catch fix (slow motion skipped above 30 FPS)\n");
+        patched.insert(0, SpeedWrapper);
+        std::printf("Lua: falling bridge slow motion capped at 30 FPS (%zu calls)\n", calls);
         return true;
     }
     if (s.hide_button_hints && IsGuideSystem(name)) {
@@ -319,6 +435,12 @@ extern "C" __attribute__((sysv_abi)) int tlg_lua_load(void* L, void* options, co
     if (StartsWith(buffer, size, "--TLGLOG ")) {
         std::printf("Lua: %.*s\n", static_cast<int>(size - 9), buffer + 9);
         std::fflush(stdout);
+        return original(L, options, Empty.data(), Empty.size(), name);
+    }
+    const std::string_view chunk(buffer, size);
+    if (Marker(chunk, "--TLGSPEED ", [](auto& state, std::string_view a) { state.Speed(a == "1"); }) ||
+        Marker(chunk, "--TLGMISSION ", [](auto& state, std::string_view a) { state.Mission(a); }) ||
+        Marker(chunk, "--TLGDEMO ", [](auto& state, std::string_view a) { state.Cutscene(a); })) {
         return original(L, options, Empty.data(), Empty.size(), name);
     }
     if (StartsWith(buffer, size, "--TLGSET")) {

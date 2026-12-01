@@ -454,6 +454,10 @@ add_executable(lua-guide-test EXCLUDE_FROM_ALL ../tests/test_lua_guide.cpp
     shim/tlg_lua.cpp shim/tlg_settings.cpp)
 target_include_directories(lua-guide-test PRIVATE shim)
 target_compile_options(lua-guide-test PRIVATE -UNDEBUG)
+add_executable(frame-cap-test EXCLUDE_FROM_ALL ../tests/test_frame_cap.cpp
+    shim/tlg_lua.cpp shim/tlg_settings.cpp)
+target_include_directories(frame-cap-test PRIVATE shim)
+target_compile_options(frame-cap-test PRIVATE -UNDEBUG)
 add_executable(readback-sources-test EXCLUDE_FROM_ALL ../tests/test_readback_sources.cpp)
 target_include_directories(readback-sources-test PRIVATE shadps4)
 target_compile_options(readback-sources-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
