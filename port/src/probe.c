@@ -1385,7 +1385,7 @@ static void log_system_specs(void) {
                 char *v = line + 12;
                 if (*v == '"') ++v;
                 v[strcspn(v, "\"\n")] = 0;
-                snprintf(os, sizeof os, "%s", v);
+                snprintf(os, sizeof os, "%.95s", v); /* os[96]: gcc -Werror=format-truncation */
                 break;
             }
         }
