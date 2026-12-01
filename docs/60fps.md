@@ -104,6 +104,20 @@ promete mais do que o modo entrega.
   no início do `EndRendering` (`vk_scheduler.cpp`). Depois dela, a intro e o gameplay a 60 rodaram
   sem crash (2 sessões de ~3 min).
 
+## Trechos que voltam a 30 FPS sozinhos
+
+Acima de 30 FPS, o port limita a apresentação em dois casos (o log diz `Lua: frame limit 30 FPS (...)` e
+`Lua: frame limit of the scripts ends`). Vem do `tabnul/the-last-guardian-definitive`.
+
+| Trecho | Por quê | Como mudar |
+|---|---|---|
+| Créditos finais (`s18_Ending`, `*_Ending_StaffRoll*`) | engasgam a cada corte acima de 30 | `credits_fps` no `tlg.ini` ou `TLG_CREDITS_FPS=30\|60\|unlocked` |
+| Ponte que desaba (`s06`, pulo para a cauda do Trico) | a câmera lenta só funciona a 30; acima disso a pegada falha e o jogo espera para sempre | `TLG_SLOW_MOTION=skip` pula a câmera lenta |
+| Ponte do fosso (`s10`, cutscene `pi_160_p04_A`) | o mesmo; o limite vale até o fim da cutscene | "Correção do travamento da ponte" (pula a câmera lenta) ou `TLG_SLOW_MOTION=skip` |
+
+A 30 FPS nada muda. Os scripts avisam o shim com chunks `--TLGMISSION`, `--TLGSPEED` e `--TLGDEMO`
+(`tlg_lua.cpp`); a regra está em `tlg_frame_cap.h` e no teste `frame-cap-test`.
+
 ## O que falta (testar à mão)
 
 1. **Física e Trico:** pulos, escaladas no pelo do Trico, o Trico pulando entre plataformas, barris,

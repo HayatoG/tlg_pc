@@ -731,7 +731,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
         const auto& s = TlgSettings::Get();
         if (fixed_limit) return EmulatorSettings.GetFrameLimit();
         const u32 limit = u32(TlgGraphics::PresentLimit(s.fps_limit, s.applied_engine_fps));
-        return limit || !fast_vblank ? limit : EmulatorSettings.GetFrameLimit();
+        const u32 chosen = limit || !fast_vblank ? limit : EmulatorSettings.GetFrameLimit();
+        // tlg: the scripts' temporary limit (end credits, bridge slow motions) only lowers it.
+        return TlgGraphics::CappedLimit(chosen, s.script_fps_cap, s.applied_engine_fps);
     };
     u32 frame_limit = current_limit();
     auto frame_period = frame_limit ? std::chrono::nanoseconds(1000000000 / frame_limit)

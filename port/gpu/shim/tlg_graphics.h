@@ -116,5 +116,14 @@ inline int EffectiveFps(int limit, int engine_fps) {
 inline int PresentLimit(int limit, int engine_fps) {
     return limit == 0 ? 0 : EffectiveFps(limit, engine_fps);
 }
+/// The present limit while the game's scripts ask for a temporary one (`cap`, 0 = none) over the
+/// chosen limit (`limit`, 0 = unlimited). It never raises the limit, and an engine at 30 FPS
+/// already runs at or below every cap.
+inline unsigned CappedLimit(unsigned limit, unsigned cap, int engine_fps) {
+    if (cap == 0 || engine_fps <= 30 || (limit != 0 && limit <= cap)) {
+        return limit;
+    }
+    return cap;
+}
 
 } // namespace TlgGraphics
