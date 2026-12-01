@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/blob_seal.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/polyfill_thread.h"
@@ -15,6 +16,7 @@
 
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 // spartanport: callbacks report write exceptions instead of hiding them in unused futures.
 #include <exception>
 #include <functional>
@@ -249,9 +251,10 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
                 using namespace Common::FS;
                 auto temp{path};
                 temp += ".tmp";
+                const auto sealed = Serialization::Sealed(v.data(), v.size() * sizeof(T));
                 {
                     const auto file = IOFile{temp, FileAccessMode::Create};
-                    if (!file.IsOpen() || file.Write(v) != v.size()) {
+                    if (!file.IsOpen() || file.Write(sealed) != sealed.size()) {
                         return;
                     }
                 }
@@ -268,8 +271,19 @@ bool WriteVector(const BlobType type, std::filesystem::path&& path_, std::vector
     return true;
 }
 
+/// False when the file does not carry its checksum: `data` is then empty.
+bool ReadSealed(const Common::FS::IOFile& file, std::vector<u8>& data) {
+    data.resize(file.GetSize());
+    if (file.Read(data) != data.size()) {
+        data.clear();
+        return false;
+    }
+    return Serialization::Unseal(data);
+}
+
 template <typename T>
-void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v) {
+void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v,
+                std::atomic<u32>& damaged) {
     using namespace Common::FS;
     path.replace_extension(GetBlobFileExtension(type));
     if (EmulatorSettings.IsPipelineCacheArchived()) {
@@ -290,14 +304,14 @@ void LoadVector(BlobType type, std::filesystem::path& path, std::vector<T>& v) {
         if (!file.IsOpen()) {
             return;
         }
-        const auto bytes = file.GetSize();
-        if (bytes % sizeof(T) != 0) {
+        std::vector<u8> data;
+        if (!ReadSealed(file, data) || data.size() % sizeof(T) != 0) {
+            damaged.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        v.resize(bytes / sizeof(T));
-        if (file.Read(v) != v.size()) {
-            v.clear();
-            return;
+        v.resize(data.size() / sizeof(T));
+        if (!data.empty()) {
+            std::memcpy(v.data(), data.data(), data.size());
         }
     }
 }
@@ -329,7 +343,7 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u8>& dat
 
     auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return LoadVector(type, path, data);
+    return LoadVector(type, path, data, damaged);
 }
 
 void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& data) {
@@ -339,7 +353,7 @@ void DataBase::Load(BlobType type, const std::string& name, std::vector<u32>& da
 
     auto path = EmulatorSettings.IsPipelineCacheArchived() ? std::filesystem::path{name}
                                                            : cache_path / name;
-    return LoadVector(type, path, data);
+    return LoadVector(type, path, data, damaged);
 }
 
 size_t DataBase::CountBlobs(BlobType type) {
@@ -391,8 +405,12 @@ void DataBase::ForEachBlob(BlobType type, const std::function<void(std::vector<u
                 using namespace Common::FS;
                 const auto& file = IOFile{file_name, FileAccessMode::Read};
                 if (file.IsOpen()) {
-                    std::vector<u8> data(file.GetSize());
-                    file.Read(data);
+                    // tlg: a damaged record is still handed over, empty: the caller counts it
+                    // as read (the warm-up's progress) and fails to parse it.
+                    std::vector<u8> data;
+                    if (!ReadSealed(file, data)) {
+                        damaged.fetch_add(1, std::memory_order_relaxed);
+                    }
                     func(std::move(data));
                 }
             }
@@ -411,7 +429,10 @@ void DataBase::Clear() {
             ++removed;
         }
     }
-    LOG_WARNING(Render, "Pipeline cache cleared ({} files): it is rebuilt for this build", removed);
+    if (removed) {
+        LOG_WARNING(Render, "Pipeline cache cleared ({} files): it is rebuilt for this build",
+                    removed);
+    }
 }
 
 void DataBase::FinishPreload() {

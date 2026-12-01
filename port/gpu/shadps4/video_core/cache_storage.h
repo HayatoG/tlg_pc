@@ -37,6 +37,10 @@ public:
 
     void Open();
     void Close();
+    /// tlg: the damaged files found by loads since the last call.
+    u32 TakeDamaged() {
+        return damaged.exchange(0, std::memory_order_relaxed);
+    }
     // spartanport: wait for queued and active writes; false if the timeout expires first.
     bool Flush(std::chrono::milliseconds timeout);
     [[nodiscard]] bool IsOpened() const {
@@ -64,6 +68,7 @@ public:
 private:
     std::jthread io_worker{};
     std::filesystem::path cache_path{};
+    std::atomic<u32> damaged{}; ///< tlg: files loaded without a matching checksum
     // spartanport: publish initialization safely to an exit hook on another thread.
     std::atomic<bool> opened{};
 };
