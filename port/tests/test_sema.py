@@ -22,6 +22,10 @@ class SemaphoreTests(unittest.TestCase):
         r=self.run_case('--cancel-delete')
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)
 
+    def test_stress_conserves_tokens(self):
+        r=subprocess.run([str(EXE.resolve()),'--stress'],capture_output=True,text=True,timeout=120)
+        self.assertEqual(r.returncode,0,r.stdout[-2000:]+r.stderr[-2000:])
+
     def test_priority_wait_blocks_until_signal(self):
         r=self.run_case('--priority')
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)

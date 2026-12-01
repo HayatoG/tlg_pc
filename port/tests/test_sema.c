@@ -116,8 +116,67 @@ static void cancellation(void) {
     assert(pthread_join(second,NULL)==0 && (uint32_t)b.result==0x8002000d);
     assert((uint32_t)poll_sem(id,1)==0x80020003);
 }
+/* Many threads on a few semaphores, with short timeouts, cancels and a delete at the end: every
+ * token signalled is either taken by exactly one wait or still counted. */
+#define STRESS_SEMAS 4
+#define STRESS_THREADS 12
+#define STRESS_ROUNDS 20000
+static uint32_t stress_id[STRESS_SEMAS];
+static long stress_signalled[STRESS_SEMAS], stress_taken[STRESS_SEMAS];
+static void *stress_worker(void *p) {
+    unsigned seed=(unsigned)(uintptr_t)p*2654435761u+1;
+    for (int i=0;i<STRESS_ROUNDS;++i) {
+        seed=seed*1103515245u+12345u;
+        const int k=(seed>>16)%STRESS_SEMAS, op=(seed>>8)%4, n=1+(seed>>20)%3;
+        if (op<2) {
+            if (signal_sem(stress_id[k],n)==0) __atomic_add_fetch(&stress_signalled[k],n,__ATOMIC_RELAXED);
+        } else if (op==2) {
+            uint32_t timeout=(seed>>4)%200;
+            const int32_t r=wait_sem(stress_id[k],n,&timeout);
+            if (r==0) __atomic_add_fetch(&stress_taken[k],n,__ATOMIC_RELAXED);
+            else assert((uint32_t)r==0x8002003c);
+        } else {
+            const int32_t r=poll_sem(stress_id[k],n);
+            if (r==0) __atomic_add_fetch(&stress_taken[k],n,__ATOMIC_RELAXED);
+            else assert((uint32_t)r==0x80020010);
+        }
+    }
+    return NULL;
+}
+static void stress(void) {
+    for (int round=0;round<3;++round) {
+        pthread_t threads[STRESS_THREADS];
+        for (int k=0;k<STRESS_SEMAS;++k) {
+            assert(create(&stress_id[k],"stress",1,0,INT_MAX,NULL)==0);
+            stress_signalled[k]=stress_taken[k]=0;
+        }
+        for (int t=0;t<STRESS_THREADS;++t)
+            assert(pthread_create(&threads[t],NULL,stress_worker,(void *)(uintptr_t)(t+1+round*STRESS_THREADS))==0);
+        for (int t=0;t<STRESS_THREADS;++t) assert(pthread_join(threads[t],NULL)==0);
+        for (int k=0;k<STRESS_SEMAS;++k) {
+            long left=stress_signalled[k]-stress_taken[k];
+            assert(left>=0 && runtime_sema_waiters(stress_id[k])==0);
+            if (left) assert(poll_sem(stress_id[k],(int32_t)left)==0);
+            assert((uint32_t)poll_sem(stress_id[k],1)==0x80020010);
+            assert(delete_sem(stress_id[k])==0);
+        }
+    }
+    /* Waiters woken by a delete that races with their waits. */
+    for (int i=0;i<400;++i) {
+        uint32_t id; assert(create(&id,"race",1,0,1,NULL)==0);
+        Task a={id,1,99,2000000}, b={id,1,99,2000000};
+        pthread_t first,second;
+        assert(pthread_create(&first,NULL,waiter,&a)==0);
+        assert(pthread_create(&second,NULL,waiter,&b)==0);
+        assert(delete_sem(id)==0);
+        assert(pthread_join(first,NULL)==0 && pthread_join(second,NULL)==0);
+        assert((uint32_t)a.result==0x8002000d || (uint32_t)a.result==0x80020003);
+        assert((uint32_t)b.result==0x8002000d || (uint32_t)b.result==0x80020003);
+    }
+}
 int main(int argc,char **argv) {
     setup();
+    if (argc>1 && !strcmp(argv[1],"--stress")) { stress(); puts("PASS: semaphore stress"); return 0; }
     if (argc>1 && !strcmp(argv[1],"--priority")) {
         /* Priority semaphores block and are woken in FIFO order. */
         uint32_t id; assert(create(&id,"priority",2,0,1,NULL)==0);
