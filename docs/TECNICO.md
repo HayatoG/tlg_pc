@@ -337,23 +337,24 @@ Todas as opções do código usam o prefixo `TLG_` (o código herdado do gow3_pc
 
 A caixinha com o botão a apertar (pular, agarrar, chamar Trico) é o **Guide system** da engine, desenhado
 pelo módulo `anzu` (função de draw em `0x190fdf0`). O port não mexe no eboot: o shim de Lua
-(`port/gpu/shim/tlg_lua.cpp`) reescreve dois trechos dos scripts do jogo antes de a VM carregá-los.
+(`port/gpu/shim/tlg_lua.cpp`) reescreve dois trechos de `game/scripts/guide/guidesystem.lua` antes de a
+VM carregá-lo. O método vem do `tabnul/the-last-guardian-definitive` (commit `1f4b454`).
 
-| Script | Âncora | O que a edição faz |
-|---|---|---|
-| `game/scripts/stages/common/guide/basic_system.lua` | `GuideSystem:Start()` | `GameConfig.guideSystem = 0` (a flag que o próprio jogo usa no caminho E3, `allstages_common_temp.lua`), dentro de `pcall` para o chunk não quebrar se a propriedade sumir |
-| `game/scripts/guide/guidesystem.lua` | `CreateObject = function(self)` | `return` imediato: o Guide system não cria nenhum objeto de dica, e aí não há o que desenhar (é a linha que o próprio jogo deixou comentada: "não iniciar o guide system") |
+| Âncora | O que a edição faz |
+|---|---|
+| `if data.Condition.ViewCond ~= nil then sysData.isCallViewCond = true end` | toda dica passa a perguntar ao Lua se pode aparecer (16 das 74 não tinham condição própria) |
+| `return sys.Condition.ViewCond(sys.Condition` (em `checkDisp`) | a resposta é sempre "não" |
 
-As duas edições são necessárias: `Guide_Basic_Reset()` chama `GuideSystem:Start()` **antes** do
-`CommonStageEnter` (onde o caminho E3 liga a flag), então a flag sozinha chegaria tarde demais; e o
-`return` sozinho deixaria o Guide system ligado e vazio. As funções do engine que usam a lista de dicas
-(`Guide_SetEnable`, `Guide_fadeIn/fadeOut`, `Guide_SaveData`, `Guide_Reset`) conferem lista vazia/nula
-antes de usar, então não há crash com o Guide system sem dicas. As edições são aplicadas só quando a
-âncora existe: um script de outra build fica intacto.
+Só a **exibição** é negada. Os objetos de dica continuam sendo criados e a lógica do tutorial
+(`AchieveCond`, norma, o progresso gravado no save) roda como no jogo, então os scripts de missão e o save
+não percebem diferença, e ligar ou desligar a opção entre sessões não perde nada. Desligar o Guide system
+inteiro (`GameConfig.guideSystem = 0` e `CreateObject` vazio) foi descartado por isso: os scripts de fase
+continuam chamando `SetNorma`, `ClearNorma`, `CountUpNorma` etc. sobre uma lista vazia. As edições só são
+aplicadas quando as duas âncoras existem: um script de outra build fica intacto.
 
 A opção só existe no launcher (vale do próximo start do jogo); o menu Insert do jogo não tem esse item.
-O log diz quais chunks foram editados (`Lua: button hints hidden in ...`); `TLG_LUA_DUMP=<pasta>` grava os
-scripts que o jogo carregou, antes da edição.
+O log diz `Lua: button hints hidden`; `TLG_LUA_DUMP=<pasta>` grava os scripts que o jogo carregou, antes
+da edição.
 
 Diagnóstico com o jogo aberto: `kill -USR1 <pid>` grava a pilha de todas as threads no log, e
 `scripts/watch_session.sh` faz isso sozinho quando o jogo fica 20 s sem frames.

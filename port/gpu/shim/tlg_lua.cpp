@@ -4,6 +4,7 @@
 // is replaced by code applying the Effects settings to the game's post-process objects, so
 // menu changes apply live. "--TLGLOG <text>" chunks print <text> (data out of Lua).
 #include "tlg_settings.h"
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -166,64 +167,46 @@ ControllerMenu.Hide = function() hide() luaCommand("trico resume") end
 end
 )";
 
-/// The start of the line that holds `at`.
-size_t LineStart(const std::string& text, size_t at) {
-    const size_t line = text.rfind('\n', at);
-    return line == std::string::npos ? 0 : line + 1;
-}
-
-/// Finds `needle` where it starts a line: only spaces and tabs may come before it. The game's
-/// commented-out lines ("-- ...") never match, so an anchor that only shows up inside a comment
-/// (the game explains its own switches that way) is not mistaken for real code.
-size_t FindLine(const std::string& text, std::string_view needle) {
-    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) {
-        bool code = true;
-        for (size_t i = LineStart(text, at); i < at; ++i) {
-            if (text[i] != ' ' && text[i] != '\t') {
-                code = false;
-                break;
-            }
-        }
-        if (code) return at;
+/// True for game/scripts/guide/GuideSystem.lua, whatever the case of the name.
+bool IsGuideSystem(std::string_view name) {
+    static constexpr std::string_view File = "scripts/guide/guidesystem.lua";
+    if (name.size() < File.size()) {
+        return false;
     }
-    return std::string::npos;
+    name.remove_prefix(name.size() - File.size());
+    for (size_t i = 0; i < File.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(name[i])) != File[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 
-/// Hides the game's button hints (setting hide_button_hints). They are the Guide system
-/// (game/scripts/guide/guidesystem.lua): the frame, the pad glyph and the blinking icon the
-/// game shows when a button does something (jump, grab, call Trico). The game has both
-/// switches and both are used here: GameConfig.guideSystem = 0 is the one the E3 build path
-/// uses (allstages_common_temp.lua) and turns the engine's guide system off; the guide
-/// system's own "do not start the guide system" line makes CreateObject return, so no guide
-/// object exists to draw. The flag alone would keep what the engine already created, the
-/// early return alone would keep the guide system running with nothing in it. A chunk whose
-/// anchor does not match is left untouched.
+/// Hides the game's button hints (setting hide_button_hints): the frame, the pad glyph and the
+/// blinking icon the game shows when a button does something (jump, grab, call Trico). They are
+/// the Guide system (game/scripts/guide/guidesystem.lua). The engine asks checkDisp each frame
+/// whether a hint box may show, but only for hints with a ViewCond of their own: here every hint
+/// asks, and the answer is always no. The guide objects are still created and their tutorial
+/// logic (AchieveCond, norma, the saved progress) runs on as in the game, so the mission
+/// scripts and the save data see no difference. Method from tabnul's the-last-guardian-definitive
+/// (commit 1f4b454). Both anchors must match, or the chunk is left untouched.
 /// True when the chunk changed.
-bool GuideEdits(std::string& patched) {
-    bool changed = false;
-    // GameConfig.guideSystem = 0 (stages/common/guide/basic_system.lua): the guide system
-    // starts here, once per stage and once per restart.
-    if (FindLine(patched, "function Guide_Basic_Reset()") != std::string::npos) {
-        const size_t start = FindLine(patched, "GuideSystem:Start()");
-        if (start != std::string::npos) {
-            patched.insert(LineStart(patched, start),
-                           "\tif GameConfig then pcall(function() GameConfig.guideSystem = 0 end) end"
-                           "\t-- tlg: no button hints\n");
-            changed = true;
-        }
+bool HideHints(std::string& patched) {
+    static constexpr std::string_view AskSet =
+        "if data.Condition.ViewCond ~= nil then sysData.isCallViewCond = true end";
+    static constexpr std::string_view Ask = "return sys.Condition.ViewCond(sys.Condition";
+    const size_t ask_set = patched.find(AskSet);
+    if (ask_set == std::string::npos) {
+        return false;
     }
-    // CreateObject = function(self) (guide/guidesystem.lua): the guide objects. The early
-    // return is the game's own commented-out switch ("do not start the guide system").
-    if (patched.find("Guide_SetGuideNum") != std::string::npos) {
-        static constexpr std::string_view Create = "CreateObject = function(self)";
-        const size_t create = FindLine(patched, Create);
-        if (create != std::string::npos) {
-            patched.insert(create + Create.size(),
-                           "\n\t\tif true then return end\t-- tlg: the button hints stay hidden");
-            changed = true;
-        }
+    const size_t ask = patched.find(Ask, ask_set + AskSet.size());
+    if (ask == std::string::npos) {
+        return false;
     }
-    return changed;
+    // Back to front, so the first position stays valid.
+    patched.insert(ask, "do return false end ");
+    patched.replace(ask_set, AskSet.size(), "sysData.isCallViewCond = true");
+    return true;
 }
 
 /// Edits game chunk `name` for the debug menus, the bridge fix and the button hints; true when
@@ -280,8 +263,12 @@ bool GameEdits(std::string& patched, std::string_view name) {
         patched.insert(at, "--");
         return true;
     }
-    if (s.hide_button_hints && GuideEdits(patched)) {
-        std::printf("Lua: button hints hidden in %.*s\n", static_cast<int>(name.size()), name.data());
+    if (s.hide_button_hints && IsGuideSystem(name)) {
+        if (!HideHints(patched)) {
+            std::printf("Lua: hide hints: GuideSystem.lua not as expected, left out\n");
+            return false;
+        }
+        std::printf("Lua: button hints hidden\n");
         return true;
     }
     return false;
