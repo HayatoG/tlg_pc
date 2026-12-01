@@ -1,10 +1,13 @@
 /* Kernel semaphores: 32-bit IDs, counted tokens and FIFO waiters.
  * Priority-ordered semaphores are approximated by FIFO order.
  *
- * Fast mode (issue #41, reported by @thearturord; on by default, TLG_SEMA_FAST=0 turns it off, read once): every semaphore has its own lock and is found by its ID in a table without a lock; a blocking wait
- * uses its thread's condition variable (made once per thread) and reads no environment variable. Without it, one lock serves every
- * semaphore and each call searches the list of all of them (about 25 ms per frame of game thread time waiting for that lock).
- * Measured 2026-11-14 on s14_CondorClash ch_020: +3% on an RX 9060 XT, +4.8% on a 5090 PC limited to 4 cores at half clock. A deleted semaphore's memory is kept in the fast mode (a thread that found it just before the delete still locks it). */
+ * Fast mode (on by default; TLG_SEMA_FAST=0 turns it off, read once): every semaphore has its own
+ * lock and is found by its ID in a table read without a lock; a blocking wait uses its thread's
+ * condition variable (made once per thread, destroyed when the thread ends). Without it one lock
+ * serves every semaphore and each call walks the list of all of them. A deleted semaphore's memory
+ * is kept in the fast mode: a thread that found it just before the delete still locks it.
+ * From tabnul/the-last-guardian-definitive (f576775, reported there by thearturord, who found
+ * about 25 ms per frame of game thread time waiting for the single lock). */
 #define _GNU_SOURCE
 #include "runtime.h"
 #include <stdio.h>
@@ -14,11 +17,6 @@
 #include <errno.h>
 #include <time.h>
 #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
-/* Profiler hooks of the original fix (issue #41): the profiler is not in this build, so they do nothing. */
-#define OS_PROF(var,name) void *var=NULL
-static inline void *tlggpu_prof_site(const char *n,int g) { (void)n; (void)g; return NULL; }
-static inline void *tlggpu_prof_enter(void *s) { return s; }
-static inline void tlggpu_prof_leave(void *p) { (void)p; }
 typedef struct Waiter {
     int32_t need, result;
     int done;
@@ -101,36 +99,50 @@ static void publish_fast(uint32_t id,Sema *s) {
     }
     __atomic_store_n(&page[id%TABLE_PAGE],s,__ATOMIC_RELEASE);
 }
+/* The calling thread's condition variable. Nothing signals it after its wait returns (a signal
+ * is sent under the semaphore's lock to a waiter still queued), so the thread's exit frees it. */
+static pthread_key_t wake_key;
+static pthread_once_t wake_once=PTHREAD_ONCE_INIT;
+static void wake_free(void *p) { pthread_cond_destroy(p); free(p); }
+static void wake_key_make(void) { host_check(pthread_key_create(&wake_key,wake_free)); }
 static pthread_cond_t *thread_wake(void) {
-    static _Thread_local pthread_cond_t wake;
-    static _Thread_local int made;
-    if (!made) {
+    host_check(pthread_once(&wake_once,wake_key_make));
+    pthread_cond_t *wake=pthread_getspecific(wake_key);
+    if (!wake) {
+        wake=malloc(sizeof(*wake));
+        if (!wake) { fputs("STOP: semaphore wait: out of memory\n",stderr); exit(21); }
         pthread_condattr_t attr;
         host_check(pthread_condattr_init(&attr));
         host_check(pthread_condattr_setclock(&attr,WAIT_CLOCK));
-        host_check(pthread_cond_init(&wake,&attr));
+        host_check(pthread_cond_init(wake,&attr));
         host_check(pthread_condattr_destroy(&attr));
-        made=1;
+        host_check(pthread_setspecific(wake_key,wake));
     }
-    return &wake;
+    return wake;
+}
+/* Detailed log mode: the first 64 timeouts, then one in a thousand. `n` is this timeout's number. */
+static void verbose_timeout(const Sema *s,uint32_t id,const char *what,size_t n) {
+    if (runtime_verbose() && (n<=64 || !(n%1000)))
+        fprintf(stderr,"Verbose: semaphore %u (%s) %s, timeout #%zu\n",id,s->name,what,n);
 }
 static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int block,uintptr_t frame) {
-    static void *wait_site,*poll_site;
-    if (!wait_site) { poll_site=tlggpu_prof_site("os.sem_poll",1); wait_site=tlggpu_prof_site("os.sem_wait",1); }
-    void *p_call=tlggpu_prof_enter(block ? wait_site : poll_site);
     Sema *s=lookup_fast(id);
-    if (!s) { tlggpu_prof_leave(p_call); return ERR(3); }
-    OS_PROF(p_lock,"os.sem_lock_own (the semaphore's own lock, TLG_SEMA_FAST)");
+    if (!s) return ERR(3);
     pthread_mutex_lock(&s->mu);
-    tlggpu_prof_leave(p_lock);
     int32_t result=0;
     if (s->deleted) result=ERR(3);
     else if (need<=0 || need>s->maximum) result=ERR(22);
     else if (s->count>=need) { s->count-=need; __atomic_add_fetch(&acquired,1,__ATOMIC_RELAXED); }
     else if (!block) result=ERR(16);
-    else if (timeout && !*timeout) { result=ERR(60); __atomic_add_fetch(&timed_out,1,__ATOMIC_RELAXED); }
+    else if (timeout && !*timeout) {
+        result=ERR(60);
+        verbose_timeout(s,id,"timed out at once (zero timeout)",__atomic_add_fetch(&timed_out,1,__ATOMIC_RELAXED));
+    }
     else {
-        if (trace_waits()) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count);
+        /* Detailed log mode caps this trace at 2000 lines; TLG_TRACE_SEMA alone stays unlimited. */
+        static unsigned verbose_waits;
+        if (trace_waits() && (!runtime_verbose() || __atomic_add_fetch(&verbose_waits,1,__ATOMIC_RELAXED)<=2000))
+            fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
         Waiter w={.need=need};
         w.wake=thread_wake();
         Waiter **tail=&s->first;
@@ -139,16 +151,15 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
         uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
         struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
         runtime_wait_begin(timeout ? "semaphore (timed)" : "semaphore",(const void *)(uintptr_t)id,s->name,NULL,frame);
-        OS_PROF(p_blocked,"wait.os_sem_blocked (game thread: a kernel semaphore has no count)");
         while (!w.done) {
             int e=timeout ? pthread_cond_timedwait(w.wake,&s->mu,&end) : pthread_cond_wait(w.wake,&s->mu);
             if (e==ETIMEDOUT && !w.done) {
                 Waiter **p=&s->first;
                 while (*p!=&w) p=&(*p)->next;
-                *p=w.next; w.result=ERR(60); w.done=1; __atomic_add_fetch(&timed_out,1,__ATOMIC_RELAXED);
+                *p=w.next; w.result=ERR(60); w.done=1;
+                verbose_timeout(s,id,"wait timed out",__atomic_add_fetch(&timed_out,1,__ATOMIC_RELAXED));
             } else if (e!=ETIMEDOUT) host_check(e);
         }
-        tlggpu_prof_leave(p_blocked);
         runtime_wait_end();
         result=w.result;
         if (!result) __atomic_add_fetch(&acquired,1,__ATOMIC_RELAXED);
@@ -158,7 +169,6 @@ static int32_t wait_count_fast(uint32_t id,int32_t need,uint32_t *timeout,int bl
         }
     }
     pthread_mutex_unlock(&s->mu);
-    tlggpu_prof_leave(p_call);
     return result;
 }
 static ABI int32_t sem_create(uint32_t *out,const char *name,uint32_t attr,
@@ -240,9 +250,7 @@ static ABI int32_t sem_poll(uint32_t id,int32_t need) { return wait_count(id,nee
 static int32_t signal_fast(uint32_t id,int32_t count) {
     Sema *s=lookup_fast(id);
     if (!s) return ERR(3);
-    OS_PROF(p_lock,"os.sem_lock_own (the semaphore's own lock, TLG_SEMA_FAST)");
     pthread_mutex_lock(&s->mu);
-    tlggpu_prof_leave(p_lock);
     int32_t result=0;
     if (s->deleted) result=ERR(3);
     else if (count<=0 || count>s->maximum-s->count) result=ERR(22);
@@ -326,7 +334,8 @@ static ABI int32_t sem_delete(uint32_t id) {
         /* out of the list and the table first; a thread that found it before sees `deleted` under its lock; the memory is kept */
         Sema *s=*p; *p=s->next;
         publish_fast(id,NULL);
-        __atomic_add_fetch(&deleted,1,__ATOMIC_RELAXED);
+        const size_t count=__atomic_add_fetch(&deleted,1,__ATOMIC_RELAXED);
+        if (runtime_verbose()) printf("Verbose: semaphore id=%u (%s) deleted, %zu deleted so far\n",id,s->name,count);
         pthread_mutex_unlock(&lock);
         pthread_mutex_lock(&s->mu);
         s->deleted=1;
