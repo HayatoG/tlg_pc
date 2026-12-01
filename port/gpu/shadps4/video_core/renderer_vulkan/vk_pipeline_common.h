@@ -56,6 +56,12 @@ public:
         return !build || build->handle.load(std::memory_order_acquire) != VK_NULL_HANDLE;
     }
 
+    /// tlg: false only for a pipeline from the cache that the driver refused at warm-up; the
+    /// warm-up counts it as a damaged entry and drops it (vk_pipeline_serialization.cpp).
+    [[nodiscard]] bool IsValid() const noexcept {
+        return build || static_cast<bool>(pipeline);
+    }
+
     /// tlg: binds recorded for the Vulkan recording thread of pipelines still being built.
     static inline std::atomic<u32> deferred_binds{0};
 
