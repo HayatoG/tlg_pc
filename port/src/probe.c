@@ -887,6 +887,9 @@ mismatch:
  * null + 0x24 / 0x44 (faults at 0x2719aa and 0x2819ea). The two lookups seen crashing get the
  * missing null test: such a record is skipped, as the game does for a stale entry.
  * TLG_ASYNC_GUARD=2 (test only) skips every record, to exercise the skip path.
+ * In this port the first of the two lookups (0xc4cdc4) is the renderer guard's (renderer_guard.h,
+ * which tests the index bound too): these guards are installed after it and leave that site to it.
+ * Without it (TLG_RENDERER_GUARD=0) both are installed here.
  * #93: a scan of every pool-table lookup that feeds these two spinlocks found three more without
  * the null test: 0xc4d8a9 (same reader, fault at 0x2819ea from 0xc4d8c0) and 0xc4a3b5 / 0xc4afc5
  * in the twin reader 0xc49540. They are guarded the same way (see install_async_guard_more).
@@ -924,13 +927,14 @@ static void install_async_guard(Segment *segments, uint64_t count) {
     static const unsigned char skip1[] = {0x31,0xc9, 0x41,0xff,0xc5};
     const uint64_t at[2] = {0xc4cdc4, 0xc4d62f}, back[2] = {0xc4cdd1, 0xc4d640}, skip[2] = {0xc4d30a, 0xc4d6ff};
     const uint64_t lock[2] = {0x271980, 0x2819c0};
-    if (!mapped(segments, count, at[0], sizeof(expect0)) || memcmp(image + at[0], expect0, sizeof(expect0)) ||
+    const unsigned first = renderer_guard_skips ? 1 : 0;
+    if ((!first && (!mapped(segments, count, at[0], sizeof(expect0)) || memcmp(image + at[0], expect0, sizeof(expect0)))) ||
         !mapped(segments, count, at[1], sizeof(expect1)) || memcmp(image + at[1], expect1, sizeof(expect1))) {
         printf("Async guard: unavailable (code signature mismatch)\n");
         return;
     }
     unsigned char *stub = allocate(page_size), *p = stub, *entry[2];
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = first; i < 2; ++i) {
         entry[i] = p;
         if (i == 0) { memcpy(p, head0, sizeof(head0)); p += sizeof(head0); }
         else { memcpy(p, head1, sizeof(head1)); p += sizeof(head1); }
@@ -945,7 +949,7 @@ static void install_async_guard(Segment *segments, uint64_t count) {
         p = async_guard_abs(p, 0xb8, (uintptr_t)image + skip[i], 0xe0);
     }
     int32_t relative[2];
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = first; i < 2; ++i) {
         const int64_t delta = (int64_t)(uintptr_t)entry[i] - (int64_t)(uintptr_t)(image + at[i] + 5);
         if (delta < INT32_MIN || delta > INT32_MAX) {
             printf("Async guard: unavailable (outside relative-jump range)\n");
@@ -954,13 +958,14 @@ static void install_async_guard(Segment *segments, uint64_t count) {
         relative[i] = (int32_t)delta;
     }
     protect(stub, page_size, 5);
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = first; i < 2; ++i) {
         const size_t length = i == 0 ? sizeof(expect0) : sizeof(expect1);
         image[at[i]] = 0xe9;
         memcpy(image + at[i] + 1, &relative[i], 4);
         memset(image + at[i] + 5, 0x90, length - 5);
     }
-    printf("Async guard: ready (2 pool lookups%s)\n", guard_mode == 2 ? ", TEST: skipping every record" : "");
+    printf("Async guard: ready (%u of 2 pool lookups%s%s)\n", 2 - first,
+           first ? "; 0xc4cdc4 is the renderer guard's" : "", guard_mode == 2 ? ", TEST: skipping every record" : "");
 }
 
 /* #93: three more pool lookups, each copied into a stub as: the original load, test reg,reg,
@@ -1741,9 +1746,6 @@ int main(int argc, char **argv) {
     if (gpu_enabled) install_bind_guard(segments, ns);
     if (gpu_enabled) install_reinit_lock(segments, ns);
 #endif
-    install_async_guard(segments, ns);
-    install_async_guard_more(segments, ns);
-    if (gpu_enabled) install_trico_guard(segments, ns);
 #ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
@@ -1810,6 +1812,10 @@ int main(int argc, char **argv) {
             printf("Renderer guard: incompatible image; not applied\n");
         }
     }
+    /* After the renderer guard: the two share the lookup at 0xc4cdc4. */
+    install_async_guard(segments, ns);
+    install_async_guard_more(segments, ns);
+    if (gpu_enabled) install_trico_guard(segments, ns);
     protect(traps, round_page((import_count + 1) * 32), 5);
     if (trace_stubs) protect(trace_stubs, round_page((import_count + 1) * TRACE_STUB_SIZE), 5);
     protect(image, round_page(size), 0);
