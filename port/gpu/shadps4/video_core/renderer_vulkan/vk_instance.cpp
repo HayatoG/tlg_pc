@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -469,16 +470,61 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    // tlg: a second queue of the graphics family, when it has one, for buffer readbacks that
-    // must not wait for the open GPU queue (BufferCache::DownloadMemory).
+    // tlg: a second queue for buffer readbacks that must not wait for the open GPU queue
+    // (BufferCache::DownloadMemory). NVIDIA reports 16 graphics queues, so queue 1 of the
+    // graphics family serves there. AMD (RADV) and Intel (ANV) report a single graphics queue,
+    // so every read fault used to take the drain path on those drivers; for them a queue of a
+    // compute or transfer family is taken instead.
+    // TLG_READBACK_QUEUE: auto (default) | graphics (only a second graphics queue) |
+    // other (always another family, for testing the AMD path on an NVIDIA card) | none.
+    const char* readback_env = std::getenv("TLG_READBACK_QUEUE");
+    const std::string_view readback_mode = readback_env && readback_env[0] ? readback_env : "auto";
     static constexpr std::array queue_priorities = {1.0f, 1.0f};
-    const u32 queue_count = family_properties[queue_family_index].queueCount >= 2 ? 2u : 1u;
-    has_readback_queue = queue_count == 2;
-    const vk::DeviceQueueCreateInfo queue_info = {
+    readback_queue_family_index = queue_family_index;
+    readback_queue_index = 0;
+    has_readback_queue = false;
+    if (readback_mode != "none") {
+        if (family_properties[queue_family_index].queueCount >= 2 && readback_mode != "other") {
+            has_readback_queue = true;
+            readback_queue_index = 1;
+        } else if (readback_mode != "graphics") {
+            for (std::size_t i = 0; i < family_properties.size(); i++) {
+                const u32 index = static_cast<u32>(i);
+                if (index == queue_family_index || family_properties[i].queueCount == 0) {
+                    continue;
+                }
+                const auto flags = family_properties[i].queueFlags;
+                if (!(flags &
+                      (vk::QueueFlagBits::eCompute | vk::QueueFlagBits::eTransfer))) {
+                    continue;
+                }
+                readback_queue_family_index = index;
+                has_readback_queue = true;
+                if (!(flags & vk::QueueFlagBits::eGraphics)) {
+                    break; // a family of its own: stop looking
+                }
+            }
+        }
+    }
+    boost::container::static_vector<vk::DeviceQueueCreateInfo, 2> queue_infos;
+    queue_infos.push_back(vk::DeviceQueueCreateInfo{
         .queueFamilyIndex = queue_family_index,
-        .queueCount = queue_count,
+        .queueCount = readback_queue_index == 1 ? 2u : 1u,
         .pQueuePriorities = queue_priorities.data(),
-    };
+    });
+    if (has_readback_queue && readback_queue_family_index != queue_family_index) {
+        queue_infos.push_back(vk::DeviceQueueCreateInfo{
+            .queueFamilyIndex = readback_queue_family_index,
+            .queueCount = 1u,
+            .pQueuePriorities = queue_priorities.data(),
+        });
+    }
+    LOG_INFO(Render_Vulkan,
+             "tlg: readback queue {} (mode {}, graphics family {} with {} queues, readback "
+             "family {} slot {})",
+             has_readback_queue ? "on" : "off", readback_mode, queue_family_index,
+             family_properties[queue_family_index].queueCount, readback_queue_family_index,
+             readback_queue_index);
 
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
@@ -497,8 +543,8 @@ bool Instance::CreateDevice() {
     }
     vk::StructureChain device_chain = {
         vk::DeviceCreateInfo{
-            .queueCreateInfoCount = 1u,
-            .pQueueCreateInfos = &queue_info,
+            .queueCreateInfoCount = static_cast<u32>(queue_infos.size()),
+            .pQueueCreateInfos = queue_infos.data(),
             .enabledExtensionCount = static_cast<u32>(enabled_extensions.size()),
             .ppEnabledExtensionNames = enabled_extensions.data(),
         },
@@ -742,7 +788,7 @@ bool Instance::CreateDevice() {
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
     if (has_readback_queue) {
-        readback_queue = device->getQueue(queue_family_index, 1);
+        readback_queue = device->getQueue(readback_queue_family_index, readback_queue_index);
     }
 
     if (calibrated_timestamps) {
@@ -829,6 +875,22 @@ void Instance::CollectDeviceParameters() {
     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Driver: {}", driver_name);
     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Version: {}", api_version);
     LOG_INFO(Render_Vulkan, "GPU_Vulkan_Extensions: {}", extensions);
+
+    // tlg: system specs in every log, Advanced logging or not (#79: a report without them).
+    // VRAM = the largest device-local heap; driverInfo carries the vendor's own version string
+    // (AMD Adrenalin "24.9.1", NVIDIA "566.36", Mesa "Mesa 24.2.3").
+    u64 vram = 0;
+    for (u32 i = 0; i < memory_properties.memoryHeapCount; ++i) {
+        const vk::MemoryHeap& heap = memory_properties.memoryHeaps[i];
+        if ((heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && heap.size > vram) {
+            vram = heap.size;
+        }
+    }
+    std::printf("System: GPU %s, %llu MiB VRAM%s, vendor 0x%04x device 0x%04x\n",
+                model_name.c_str(), static_cast<unsigned long long>(vram >> 20),
+                IsIntegrated() ? " (integrated)" : "", properties.vendorID, properties.deviceID);
+    std::printf("System: driver %s %s (%s), Vulkan %s\n", vendor_name.c_str(),
+                driver.driverInfo.data(), driver_version.c_str(), api_version.c_str());
 }
 
 void Instance::CollectPhysicalMemoryInfo() {

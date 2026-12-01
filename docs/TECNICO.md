@@ -356,6 +356,20 @@ A opção só existe no launcher (vale do próximo start do jogo); o menu Insert
 O log diz `Lua: button hints hidden`; `TLG_LUA_DUMP=<pasta>` grava os scripts que o jogo carregou, antes
 da edição.
 
+### Correções trazidas do tabnul (interruptores para depuração)
+
+Do [tabnul/the-last-guardian-definitive](https://github.com/tabnul/the-last-guardian-definitive). Cada
+commit portado cita o original (`cherry picked from commit ...`). Os patches no código do jogo conferem os
+bytes antes de escrever: em outro eboot ficam desligados e o log diz `unavailable (code signature mismatch)`.
+
+| Opção | Padrão | O que faz |
+|---|---|---|
+| `TLG_ASYNC_GUARD` | `1` | 5 buscas do leitor de resultados do compute assíncrono pulam registros de um pool já liberado (falhas em `0x2719aa` / `0x2819ea`); `0` desliga |
+| `TLG_TRICO_GUARD` | `1` | travamento no carregamento (`0xe19214`): a cópia por quadro pula o Trico ainda sem a parte do modelo; `0` desliga |
+| `TLG_READBACK_QUEUE` | `auto` | segunda fila para readbacks; em GPUs com uma única fila gráfica (AMD, Intel) usa uma fila de compute/transfer. `graphics` = comportamento antigo, `other`, `none` |
+| `TLG_TOGGLE_FILE`, 2ª máscara `256` | — | volta a ignorar escritas da GPU no meio de uma textura (iluminação errada) |
+| `TLG_TOGGLE_FILE`, 2ª máscara `512` | — | volta a reaproveitar um volume 3D de outras dimensões no mesmo endereço (cores erradas no Trico e nas paredes) |
+
 Diagnóstico com o jogo aberto: `kill -USR1 <pid>` grava a pilha de todas as threads no log, e
 `scripts/watch_session.sh` faz isso sozinho quando o jogo fica 20 s sem frames.
 

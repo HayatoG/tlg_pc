@@ -63,6 +63,21 @@ local function Feature(o,name,pct)
   if pct==0 and on then o.features='~'..name B.off[name]=true
   elseif pct>0 and B.off[name] then B.off[name]=nil if not on then o.features='|'..name end end
 end
+-- Brain room dome (s17_SentinelTower ST_010_BrainRoom): BrainControlExt heals the dome by
+-- darkDomeHealFastSpeed/SlowSpeed per frame, tuned for the PS4's 30 FPS, so at 60 FPS it grew back
+-- twice as fast (4x at 120). Scaled by the frame time to the 30 FPS pace, never above the game's
+-- own value. From tabnul/the-last-guardian-definitive#100 (commit 99f49e1).
+local DOME='F:game/stages/s17_SentinelTower/props/darkDome | EXT:BrainControlExt'
+local function Dome()
+  local okd,dt=pcall(MSC_GetGameDelta)
+  if not okd or type(dt)~='number' or dt<=0 then return end
+  B.domedt=(B.domedt or dt)*0.8+dt*0.2
+  local oko,o=pcall(MS.SearchObject,DOME)
+  if not oko or not o then return end
+  local pct=math.min(100,B.domedt*3000)
+  Scale(o,'domef','darkDomeHealFastSpeed',pct)
+  Scale(o,'domes','darkDomeHealSlowSpeed',pct)
+end
 local pp=FindObject('_default_env_pp')
 local cam=FindObject('_trico_camera')
 local cs=FindObject('_default_env_cs')
@@ -117,6 +132,7 @@ std::string SetChunk() {
                   s.chromatic.load() * 0.002, s.vignette.load() * 0.01, s.game_sharpen.load(),
                   s.lod.load());
     code += line;
+    code += "Dome()\n";
     if (subtitle_shift) {
         // Re-applied every tick: SubtitleSystem:Initialize resets it to (0, -OFFSET_Y).
         std::snprintf(line, sizeof(line),
@@ -261,6 +277,24 @@ bool GameEdits(std::string& patched, std::string_view name) {
             return false;
         }
         patched.insert(at, "--");
+        return true;
+    }
+    // Tail catch fix: the same freeze on the falling bridge (s06_FallingBridge, mission
+    // FB_e02_Demo_003, cutscenes fb_050 action_3 + fb_110 action_1, issue #39). The jump to
+    // Trico's tail starts slow motion (15%); above 30 FPS it is choppy and the catch can be
+    // missed, so the game waits forever. Skipped only when the engine runs above 30 FPS (60 or
+    // unlocked); at 30 the original slow motion stays (smooth there, no freeze).
+    static constexpr std::string_view TailJump = "game/stages/s06_FallingBridge/demo/fb_110', 'action_1')";
+    static constexpr std::string_view TailSlowMotion = "MS.SetGameSpeed(0.15, 0.25)";
+    if (s.applied_engine_fps.load() > 30 &&
+        name == "data_trico/game/scripts/stages/s06_FallingBridge/missionScript.lua") {
+        const size_t jump = patched.find(TailJump);
+        const size_t at = jump == std::string::npos ? jump : patched.find(TailSlowMotion, jump);
+        if (at == std::string::npos) {
+            return false;
+        }
+        patched.insert(at, "--");
+        std::printf("Lua: tail catch fix (slow motion skipped above 30 FPS)\n");
         return true;
     }
     if (s.hide_button_hints && IsGuideSystem(name)) {

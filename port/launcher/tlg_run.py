@@ -241,7 +241,11 @@ INI_KEYS = ('mouse_enabled', 'mouse_sensitivity', 'mouse_invert_y', 'key_map', '
 
 
 def key_map_spec(mapping):
-    """The tlg.ini key_map value: only the buttons that differ from the defaults."""
+    """The tlg.ini key_map value: only the buttons that differ from the defaults. A ',' key
+    (typed in, or saved by an older launcher) goes out as "Comma": ',' splits the entries."""
+    def comma(value):
+        return '|'.join('Comma' if part.strip() == ',' else part.strip() for part in value.split('|'))
+    mapping = {button: comma(value) for button, value in mapping.items()}
     return ','.join(f'{button}={value.strip()}' for button, value in mapping.items()
                     if button in DEFAULT_KEYS and value.strip() and value.strip() != DEFAULT_KEYS[button])
 
@@ -701,6 +705,12 @@ def build_env(settings, extra=None):
             env['LD_LIBRARY_PATH'] = libraries
         else:
             env.pop('LD_LIBRARY_PATH', None)
+        # The game restarts through this launcher (TLG_RESTART_COMMAND, also after the end credits).
+        # With these it counts as a child of the running launcher and skips setting up its library
+        # path: tkinter then fails on libBLT.2.5.so.8.6 (issue #25).
+        env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+        for key in [key for key in env if key.startswith('_PYI_')]:
+            del env[key]
     # Shaders and pipelines beside the saves (the GPU reads it when it starts; before, Linux used
     # shadPS4's ~/.local/share/shadPS4 and Windows <saves>/user).
     env['TLG_GPU_USER_DIR'] = str(gpu_user_dir())

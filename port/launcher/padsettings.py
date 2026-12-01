@@ -37,7 +37,7 @@ KEY_NAMES = frozenset(
     ['Return', 'Escape', 'Backspace', 'Tab', 'Space', '-', '=', '[', ']', '\\', '#', ';', "'", '`', ',', '.',
      '/', 'CapsLock', 'PrintScreen', 'ScrollLock', 'Pause', 'Insert', 'Home', 'PageUp', 'Delete', 'End',
      'PageDown', 'Right', 'Left', 'Down', 'Up', 'Numlock', 'Keypad /', 'Keypad *', 'Keypad -', 'Keypad +',
-     'Keypad Enter', 'Keypad .', 'Keypad =', 'Menu', 'Application',
+     'Keypad Enter', 'Keypad .', 'Keypad =', 'Menu', 'Application', 'Comma',
      'Left Ctrl', 'Left Shift', 'Left Alt', 'Left GUI', 'Right Ctrl', 'Right Shift', 'Right Alt', 'Right GUI'])
 _KEY_NAMES_LOWER = {name.lower() for name in KEY_NAMES}
 MAX_SPEC = 1023        # runtime_pad.c copies the value into char copy[1024]

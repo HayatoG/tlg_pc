@@ -582,7 +582,14 @@ void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
         // Only consider images that match base address.
         // TODO: Maybe also consider subresources
         if (image.info.guest_address != address) {
-            return;
+            // tlg #24: a GPU write into the middle of an image (e.g. one cube of the environment
+            // cube array) left the cached image stale, so areas were lit with an old probe. Such
+            // writes dirty the image too. Toggle file, second mask bit 256 turns it off (A/B).
+            if (!image.Overlaps(address, max_size) ||
+                TlgToggle::Disabled2(TlgToggle::GpuWriteSubresourceOff)) {
+                return;
+            }
+            TlgStats::gpu_subresource_writes.fetch_add(1, std::memory_order_relaxed);
         }
         // Ensure image is reuploaded when accessed again.
         InvalidateAlias(image);
@@ -671,6 +678,19 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested_info, Bindi
     return cache_image_id;
 }
 
+// #89: the first 32 replaced 3D volumes go to the log (rare: a few per stage load).
+static void NoteVolumeReplace(const ImageInfo& req, const Image& cache, bool safe) {
+    static std::atomic<u32> printed{0};
+    if (printed.fetch_add(1, std::memory_order_relaxed) >= 32) {
+        return;
+    }
+    std::printf("Texture cache: 3D volume at %#llx replaced (%ux%ux%u -> %ux%ux%u, freed=%d)\n",
+                (unsigned long long)req.guest_address, cache.info.size.width,
+                cache.info.size.height, cache.info.size.depth, req.size.width, req.size.height,
+                req.size.depth, safe ? 1 : 0);
+    std::fflush(stdout);
+}
+
 std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& image_info,
                                                            BindingType binding,
                                                            ImageId cache_image_id,
@@ -699,6 +719,27 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
         // Compressed view of uncompressed image with same block size.
         if (image_info.props.is_block && !cache_image.info.props.is_block) {
             return {ExpandImage(image_info, cache_image_id), -1, -1};
+        }
+
+        // tlg (#89 root): a 3D volume with other dimensions at the same address is a different
+        // texture. The engine's GPU heap moves place a light grid (36x36x1431 RGBA16F) where an
+        // older, deeper grid (36x36x1584) was cached. The view case below reused the deeper image
+        // (its byte size is larger), so every depth lookup hit the wrong slice and slices past the
+        // grid held the next texture's bytes: red/cyan/blue tints that change with world height.
+        // A 3D view cannot select a depth range, and the expand case copied the old slices over
+        // the fresh upload. So replace it; the new image is built from memory, which (or the GPU
+        // buffer the move wrote) holds the current bytes. Images with GPU-only content keep the
+        // old path. Old behaviour: toggle Volume3DReuseOld.
+        if (image_info.type == AmdGpu::ImageType::Color3D &&
+            cache_image.info.type == AmdGpu::ImageType::Color3D &&
+            image_info.size != cache_image.info.size &&
+            False(cache_image.flags & ImageFlagBits::GpuModified) &&
+            !TlgToggle::Disabled2(TlgToggle::Volume3DReuseOld)) {
+            NoteVolumeReplace(image_info, cache_image, safe_to_delete);
+            if (safe_to_delete) {
+                FreeImage(cache_image_id);
+            }
+            return {merged_image_id, -1, -1};
         }
 
         if (image_info.guest_size == cache_image.info.guest_size &&
@@ -1798,6 +1839,8 @@ void TextureCache::ReportMemory() {
                 num(passes), num(walked), num(skip_tiled), num(skip_unpressured), num(freed),
                 num(lookups), num(candidates),
                 lookups ? static_cast<double>(candidates) / static_cast<double>(lookups) : 0.0);
+    std::printf("Subresource GPU writes (5 s): %llu\n",
+                num(TlgStats::gpu_subresource_writes.exchange(0, std::memory_order_relaxed)));
 }
 
 void TextureCache::GarbageCollectSamplers() {
