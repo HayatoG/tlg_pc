@@ -4,6 +4,7 @@
 // is replaced by code applying the Effects settings to the game's post-process objects, so
 // menu changes apply live. "--TLGLOG <text>" chunks print <text> (data out of Lua).
 #include "tlg_settings.h"
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -182,7 +183,50 @@ ControllerMenu.Hide = function() hide() luaCommand("trico resume") end
 end
 )";
 
-/// Edits game chunk `name` for the debug menus and the bridge fix; true when it changed.
+/// True for game/scripts/guide/GuideSystem.lua, whatever the case of the name.
+bool IsGuideSystem(std::string_view name) {
+    static constexpr std::string_view File = "scripts/guide/guidesystem.lua";
+    if (name.size() < File.size()) {
+        return false;
+    }
+    name.remove_prefix(name.size() - File.size());
+    for (size_t i = 0; i < File.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(name[i])) != File[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Hides the game's button hints (setting hide_button_hints): the frame, the pad glyph and the
+/// blinking icon the game shows when a button does something (jump, grab, call Trico). They are
+/// the Guide system (game/scripts/guide/guidesystem.lua). The engine asks checkDisp each frame
+/// whether a hint box may show, but only for hints with a ViewCond of their own: here every hint
+/// asks, and the answer is always no. The guide objects are still created and their tutorial
+/// logic (AchieveCond, norma, the saved progress) runs on as in the game, so the mission
+/// scripts and the save data see no difference. Method from tabnul's the-last-guardian-definitive
+/// (commit 1f4b454). Both anchors must match, or the chunk is left untouched.
+/// True when the chunk changed.
+bool HideHints(std::string& patched) {
+    static constexpr std::string_view AskSet =
+        "if data.Condition.ViewCond ~= nil then sysData.isCallViewCond = true end";
+    static constexpr std::string_view Ask = "return sys.Condition.ViewCond(sys.Condition";
+    const size_t ask_set = patched.find(AskSet);
+    if (ask_set == std::string::npos) {
+        return false;
+    }
+    const size_t ask = patched.find(Ask, ask_set + AskSet.size());
+    if (ask == std::string::npos) {
+        return false;
+    }
+    // Back to front, so the first position stays valid.
+    patched.insert(ask, "do return false end ");
+    patched.replace(ask_set, AskSet.size(), "sysData.isCallViewCond = true");
+    return true;
+}
+
+/// Edits game chunk `name` for the debug menus, the bridge fix and the button hints; true when
+/// it changed.
 bool GameEdits(std::string& patched, std::string_view name) {
     const auto& s = TlgSettings::Get();
     if (s.level_select && name == "data_trico/game/scripts/startup.lua") {
@@ -251,6 +295,14 @@ bool GameEdits(std::string& patched, std::string_view name) {
         }
         patched.insert(at, "--");
         std::printf("Lua: tail catch fix (slow motion skipped above 30 FPS)\n");
+        return true;
+    }
+    if (s.hide_button_hints && IsGuideSystem(name)) {
+        if (!HideHints(patched)) {
+            std::printf("Lua: hide hints: GuideSystem.lua not as expected, left out\n");
+            return false;
+        }
+        std::printf("Lua: button hints hidden\n");
         return true;
     }
     return false;
