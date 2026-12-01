@@ -9,6 +9,7 @@
 #include <time.h>
 #include "tlg_copy.h"
 #include "tlg_toggles.h"
+#include "tlg_command_diag.h"
 #include <cstdio>
 #include <boost/preprocessor/stringize.hpp>
 
@@ -86,19 +87,36 @@ Liverpool::~Liverpool() {
 }
 
 void Liverpool::ProcessCommands() {
-    if (num_commands && rasterizer) {
-        rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands); // tlg: commands touch the caches
-    }
-    // Process incoming commands with high priority
+    // tlg: a readback runs in order on the draw recording thread; anything else touches the
+    // caches from this thread, so the pipe is drained first (which also runs the readbacks
+    // handed over before it: the order between the two kinds holds).
+    // Drain before *each* such callback, not once per group (tabnul PR #151): a command queued
+    // after an earlier drain must not change buffer ranges while the recorder is still hashing
+    // them (stage B faulting on a page stage A waits for hung both threads).
     while (num_commands) {
-        Common::UniqueFunction<void> callback{};
+        Command command{};
         {
             std::scoped_lock lk{submit_mutex};
-            callback = std::move(command_queue.front());
+            command = std::move(command_queue.front());
             command_queue.pop();
             --num_commands;
         }
-        callback();
+        if (command.in_order && rasterizer && rasterizer->RunCommandInOrder(std::move(command.func))) {
+            continue;
+        }
+        if (rasterizer) {
+            if (TlgStats::perf_diag_enabled) {
+                const auto queued =
+                    static_cast<std::uint64_t>(num_commands.load(std::memory_order_relaxed)) + 1;
+                TlgStats::cmd_drain_groups.fetch_add(1, std::memory_order_relaxed);
+                TlgStats::cmd_drain_queued.fetch_add(queued, std::memory_order_relaxed);
+                auto previous = TlgStats::cmd_drain_max.load(std::memory_order_relaxed);
+                while (queued > previous && !TlgStats::cmd_drain_max.compare_exchange_weak(
+                                                previous, queued, std::memory_order_relaxed)) {}
+            }
+            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands); // tlg: commands touch the caches
+        }
+        command.func();
     }
 }
 
@@ -261,6 +279,12 @@ void SignalEop(const PM4CmdEventWriteEop& eop) {
 void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     const auto eop = *reinterpret_cast<const PM4CmdEventWriteEop*>(data);
     rasterizer.ProcessDownloadImages();
+    rasterizer.EagerCopyAtFence();
+    // tlg: the label is written after the eager copies were taken so a cached page never contains
+    // a stale fence value.
+    if (eop.data_sel.Value() != DataSelect::None) {
+        rasterizer.GetBufferCache().MarkFenceWrite(reinterpret_cast<VAddr>(eop.Address<u32>()), 8);
+    }
     // Guest memory copies on the copy threads precede the fence the guest sees.
     // TLG_ASYNC_FENCES=1 writes it once they are done instead of waiting for them; measured
     // slower (79 vs 83 FPS): the guest waits on these fences, and later fences stall it more
@@ -341,6 +365,8 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.WaitHostCopies();
     rasterizer.WaitDeferredSignals();
     rasterizer.ProcessDownloadImages();
+    rasterizer.EagerCopyAtFence();
+    rasterizer.GetBufferCache().MarkFenceWrite(reinterpret_cast<VAddr>(event_eos.Address()), 8);
     event_eos.SignalFence([](void* address, u64 value, u32 num_bytes) {
         auto* memory = Core::Memory::Instance();
         TlgWriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, TlgWriteLog::Fence);
@@ -1367,11 +1393,13 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
 
     auto base_addr = reinterpret_cast<VAddr>(acb.data());
     size_t acb_size = acb.size_bytes();
-    while (!acb.empty()) {
-        ProcessCommands();
+    const auto drain_for_compute = [&] {
         if (rasterizer) {
             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCompute); // tlg: compute work uses the caches
         }
+    };
+    while (!acb.empty()) {
+        ProcessCommands();
 
         auto* header = reinterpret_cast<const PM4Header*>(acb.data());
         u32 next_dw_off = header->type3.NumWords() + 1;
@@ -1433,6 +1461,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::DmaData: {
+            drain_for_compute();
             const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
             if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
                 break;
@@ -1485,6 +1514,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             if (!rasterizer) {
                 break;
             }
+            drain_for_compute();
             const PM4CmdRewind* rewind = reinterpret_cast<const PM4CmdRewind*>(header);
             while (!rewind->Valid()) {
                 YIELD_ASC(vqid);
@@ -1502,6 +1532,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                              (set_data->reg_offset - 0x200);
                 std::memcpy(addr, header + 2, set_size);
             } else {
+                drain_for_compute();
                 std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                             header + 2, set_size);
                 // tlg: interleaves with the graphics stream at an unpredictable point, so
@@ -1519,6 +1550,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::DispatchDirect: {
+            drain_for_compute();
             const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
@@ -1545,6 +1577,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::DispatchIndirect: {
+            drain_for_compute();
             const auto* dispatch_indirect =
                 reinterpret_cast<const PM4CmdDispatchIndirectMec*>(header);
             auto& cs_program = GetCsRegs();
@@ -1564,6 +1597,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::WriteData: {
+            drain_for_compute();
             // tlg: copies deferred to the recording thread precede writes the guest sees, and
             // so do graphics fences deferred to it (the pipe was drained before this packet).
             if (rasterizer) {
@@ -1581,6 +1615,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::MemSemaphore: {
+            drain_for_compute();
             const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
             if (mem_semaphore->IsSignaling()) {
                 mem_semaphore->Signal();
@@ -1593,6 +1628,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::WaitRegMem: {
+            drain_for_compute();
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
             while (!wait_reg_mem->Test(regs.reg_array)) {
@@ -1601,6 +1637,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             break;
         }
         case PM4ItOpcode::ReleaseMem: {
+            drain_for_compute();
             // tlg: copies deferred to the recording thread precede writes the guest sees, and
             // so do graphics fences deferred to it (the pipe was drained before this packet).
             if (rasterizer) {
@@ -1610,6 +1647,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
             if (rasterizer) {
                 rasterizer->ProcessDownloadImages();
+                rasterizer->EagerCopyAtFence();
+                rasterizer->GetBufferCache().MarkFenceWrite(release_mem->Address<VAddr>(), 8);
             }
             release_mem->SignalFence(
                 [pipe_id = queue.pipe_id] {

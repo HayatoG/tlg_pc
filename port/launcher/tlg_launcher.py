@@ -70,6 +70,7 @@ TEXT = {
     'debug': ('Debug (at start)', 'Depuração (ao iniciar)'),
     'level_select': ('Level select and QA menu', 'Seleção de fases e menu de QA'),
     'bridge_fix': ('Collapsing bridge freeze fix', 'Correção do travamento da ponte que desaba'),
+    'tail_climb_fix': ('Tail & fur climbing fix (experimental)', 'Correção de escalada no rabo/pelo (experimental)'),
     'hints': ('On-screen hints', 'Dicas na tela'),
     'hide_button_hints': ('Hide the button hints', 'Esconder as dicas de botão'),
     'hints_hint': ('The game shows a box with the button to press (jump, grab, call Trico). This option keeps those boxes '
@@ -506,9 +507,10 @@ class Launcher:
         debug = self.card(image, self.t('debug'), 2, 0, span=2)
         self.check(debug, 0, 'level_select')
         self.check(debug, 1, 'bridge_fix')
+        self.check(debug, 2, 'tail_climb_fix')
         ttk.Label(debug, text=self.t('debug_hint'), style='Card.TLabel',
                   foreground=self.colors['muted'], wraplength=560, justify='left').grid(
-            row=2, column=0, columnspan=3, sticky='w', pady=(10, 0))
+            row=3, column=0, columnspan=3, sticky='w', pady=(10, 0))
 
         control_page = self.settings_page('controls', 'controls_hint')
         controls = self.card(control_page, self.t('controls'), 0, 0, span=2)

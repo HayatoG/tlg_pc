@@ -5,6 +5,7 @@
 
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
+#include "common/unique_function.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_bind_helper.h"
@@ -52,6 +53,11 @@ public:
 
     [[nodiscard]] VideoCore::TextureCache& GetTextureCache() noexcept {
         return texture_cache;
+    }
+
+    /// tlg: see BufferCache::EagerCopyAtFence (fence packets, before the guest sees them).
+    void EagerCopyAtFence() {
+        buffer_cache.EagerCopyAtFence();
     }
 
     void Draw(bool is_indexed, u32 index_offset = 0, const PreparedDraw* prepared = nullptr);
@@ -103,6 +109,9 @@ public:
     /// Returns true when the task was handed to the recording thread (not run yet).
     bool RunInOrder(OrderedTask task, const void* data, u32 size,
                     u64 toggle = TlgToggle::PipelinedTasks);
+    /// tlg: sends an arbitrary GPU-thread command (SendCommand<_, true>) to the draw pipe when
+    /// recording on stage A, so it runs without waiting to drain draws before it. Returns true if handled.
+    bool RunCommandInOrder(Common::UniqueFunction<void>&& command);
     /// Stage A: the draw pipe position after the last handed-over packet, and whether the
     /// recording thread has run everything before a position.
     [[nodiscard]] u64 DrawPipeHead() const {
@@ -295,6 +304,16 @@ private:
     bool TexturesBindableOnHelper(const Shader::Info& stage, const PreparedStage* prepared);
     static void RunTextureTask(void* rasterizer);
     static void JoinBindHelper(void* rasterizer);
+
+    struct ComputeBinder {
+        vk::Pipeline handle;
+        const ComputePipeline* pending;
+        void operator()(vk::CommandBuffer cmdbuf) const;
+    };
+    static ComputeBinder ComputeBind(const ComputePipeline* pipeline);
+
+    void SubmitIfWorkPiledUp(const RenderState& next_state);
+    u64 work_submits = 0;
 
     /// Display pass: counts the frame (TlgStats::gpu_frames) and, with TLG_BUFFER_STATS, the lag.
     void NoteFrameStart();

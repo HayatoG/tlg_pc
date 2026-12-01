@@ -85,7 +85,10 @@ inline bool Disabled(std::uint64_t bit) {
 /// The second mask (second number in TLG_TOGGLE_FILE): the first one has no free bits left.
 enum : std::uint64_t {
     ShaderCodeBacking = 1, ///< per-draw shader code reads through the backing view
+    ReadbackSideQueue = 2, ///< readbacks of finished GPU writes copy on the second queue
     ImageHashBacking = 32, ///< texture change hashes read through the backing view
+    PipelinedCommands = 64, ///< SendCommand<_, true> runs in order on the draw recording thread
+    ExactReadbackWaits = 128, ///< TextureCache resolve/cancel uses exact byte range
 };
 inline bool Disabled2(std::uint64_t bit) {
     return (__atomic_load_n(&runtime_disabled_optimizations2, __ATOMIC_RELAXED) & bit) != 0;
@@ -103,6 +106,12 @@ inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<unsigned long> gpu_thread_id{0}; ///< Windows thread id of the GPU command thread
 inline std::atomic<std::uint64_t> draws{0}, dispatches{0}, submissions{0};
+/// Requests that force the GPU command thread to drain the draw pipeline (TLG_PERF_DIAG).
+inline std::atomic<std::uint64_t> cmd_buffer_readback{0}, cmd_image_readback{0}, cmd_flip{0};
+inline const bool perf_diag_enabled = [] {
+    const char* env = std::getenv("TLG_PERF_DIAG");
+    return env && env[0] == '1';
+}();
 /// Frames the GPU command thread has started (display pass), for per-frame diagnostics.
 inline std::atomic<std::uint64_t> gpu_frames{0};
 /// Wall time spent in operations suspected of stalls (ns, all threads).
@@ -153,4 +162,12 @@ inline std::atomic<std::uint64_t> gpu_signal_faults{0};
 /// Protection changes: calls and pages, those removing write access (TLB shootdowns) apart.
 inline std::atomic<std::uint64_t> protect_calls{0}, protect_pages{0}, protect_revoke_calls{0},
     protect_revoke_pages{0};
+/// Video memory by owner, for the memory report (TLG_FRAME_STATS): Vulkan images by creator, and
+/// the device memory backing the sparse buffer arenas (made resident, never freed).
+enum ImageOwner : std::uint8_t { OwnerHost, OwnerTextureCache, OwnerScene, OwnerPack, ImageOwners };
+inline std::atomic<std::int64_t> image_bytes[ImageOwners]{}, image_count[ImageOwners]{};
+inline std::atomic<std::uint64_t> arena_resident_bytes{0};
+/// Texture cache region lookups (ForEachImageInRegion) and the images they looked at, for the
+/// memory report: stale images in the page table make every lookup slower.
+inline std::atomic<std::uint64_t> region_lookups{0}, region_candidates{0};
 } // namespace TlgStats

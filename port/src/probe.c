@@ -5,10 +5,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
+#include "renderer_guard.h"
+#include "format_guard.h"
 #include "runtime.h"
 #include "cpu_check.h"
 #include "isa_rewrite.h"
 #include "gpu/tlggpu.h"
+#include "gpu/shim/tlg_memory_op_diag.h"
 #if !defined(__x86_64__) || !defined(__GNUC__)
 #error This prototype requires x86-64 GCC or Clang (including MinGW).
 #endif
@@ -33,11 +36,31 @@ static char (*names)[128];
 static uint64_t import_count;
 static unsigned char *image;
 static size_t page_size;
+static uint64_t *renderer_guard_skips;
+static uint64_t *format_guard_skips;
+static void renderer_guard_report(void) {
+    if (renderer_guard_skips)
+        fprintf(stderr,"Renderer guard: %llu invalid results skipped\n",
+                (unsigned long long)__atomic_load_n(renderer_guard_skips,__ATOMIC_RELAXED));
+    if (format_guard_skips)
+        fprintf(stderr,"Format guard: %llu zero-byte formats rejected\n",
+                (unsigned long long)__atomic_load_n(format_guard_skips,__ATOMIC_RELAXED));
+}
+#ifdef _WIN32
+/* Opt-in progress reports keep diagnostics available even when a bounded test is terminated. */
+static DWORD WINAPI renderer_guard_monitor(void *unused) {
+    (void)unused;
+    for (;;) { Sleep(10000); renderer_guard_report(); fflush(stderr); }
+}
+#endif
 typedef struct { uint64_t base, size, init, tls_address, tls_memsz, tls_filesz, tls_module; } LinkedModule;
 static LinkedModule modules[16];
 static uint64_t module_count;
 static int entered_game;
 static int gpu_enabled;
+#ifdef _WIN32
+static int fault_site_diag;
+#endif
 static unsigned cpu_missing_sets; /* CPU_SET_* the host lacks; the guest code needs them rewritten */
 static IsaTable *isa_table; /* rewritten sites (--isa-rewrite); the fault handlers and the report read it */
 #ifndef _WIN32
@@ -177,6 +200,56 @@ static LONG fatal_exception(EXCEPTION_POINTERS *info) {
         fprintf(stderr,"Fault: exception 0x%08lx at %s (thread %lu)\n",record->ExceptionCode,where,GetCurrentThreadId());
     fprintf(stderr,"  rax=%016llx rbx=%016llx rcx=%016llx rdx=%016llx\n  rsi=%016llx rdi=%016llx rbp=%016llx rsp=%016llx\n",
             c->Rax,c->Rbx,c->Rcx,c->Rdx,c->Rsi,c->Rdi,c->Rbp,c->Rsp);
+    /* The resource-upload crash has a non-null but invalid second argument. Capture
+     * the caller's saved renderer and slot without dereferencing untrusted pointers. */
+    if (getenv("TLG_RENDER_FAULT_DIAG") && image &&
+        (c->Rip-(uintptr_t)image==0x1479ddd || c->Rip-(uintptr_t)image==0x1479c52)) {
+        uintptr_t renderer=0, object=0, resource=0;
+        SIZE_T got=0;
+        HANDLE self=GetCurrentProcess();
+        int ok;
+        if (c->Rip-(uintptr_t)image==0x1479c52) {
+            renderer=(uintptr_t)c->R14;
+            ok=1;
+        } else {
+            ok=ReadProcessMemory(self,(void *)(uintptr_t)(c->Rbp-0x10),&renderer,sizeof(renderer),&got) && got==sizeof(renderer);
+        }
+        if (ok && c->R15<32)
+            ok=ReadProcessMemory(self,(void *)(renderer+0x2098+c->R15*8),&object,sizeof(object),&got) && got==sizeof(object);
+        else ok=0;
+        if (ok && object)
+            ok=ReadProcessMemory(self,(void *)(object+0x30),&resource,sizeof(resource),&got) && got==sizeof(resource);
+        fprintf(stderr,"Resource fault: renderer=%p slot=%llu object=%p resource=%p readable=%d\n",
+                (void *)renderer,c->R15,(void *)object,(void *)resource,ok);
+    }
+    /* Optional, narrowly scoped snapshot for the renderer's null-object failure. Reads are
+     * guarded because this runs after an exception and the guest may already be inconsistent. */
+    if (getenv("TLG_RENDER_FAULT_DIAG") && image && c->Rip-(uintptr_t)image==0x2719aa) {
+        uintptr_t frame[2]={0}, saved_r12=0, table_ref=0, table=0, object=0, item_count=0;
+        uint32_t item[2]={0}, table_count=0; SIZE_T got=0;
+        HANDLE self=GetCurrentProcess();
+        int ok=ReadProcessMemory(self,(void *)(uintptr_t)c->Rbp,frame,sizeof(frame),&got) && got==sizeof(frame);
+        ok=ok && ReadProcessMemory(self,(void *)(uintptr_t)(c->Rbp-0x20),&saved_r12,sizeof(saved_r12),&got) && got==sizeof(saved_r12);
+        ok=ok && ReadProcessMemory(self,(void *)(saved_r12+c->R14+0x80),item,sizeof(item),&got) && got==sizeof(item);
+        ok=ok && ReadProcessMemory(self,(void *)(frame[0]-0x520),&table_ref,sizeof(table_ref),&got) && got==sizeof(table_ref);
+        ok=ok && ReadProcessMemory(self,(void *)table_ref,&table,sizeof(table),&got) && got==sizeof(table);
+        ok=ok && ReadProcessMemory(self,(void *)(table_ref+8),&table_count,sizeof(table_count),&got) && got==sizeof(table_count);
+        ok=ok && ReadProcessMemory(self,(void *)(frame[0]-0x5e8),&item_count,sizeof(item_count),&got) && got==sizeof(item_count);
+        ok=ok && ReadProcessMemory(self,(void *)(table+8*(item[0]>>16)),&object,sizeof(object),&got) && got==sizeof(object);
+        fprintf(stderr,"  renderer diagnostic: valid=%d r12=%016llx r14=%016llx caller_rbp=%016llx item=%08x,%08x item_number=%llu item_count=%llu table_ref=%p table=%p table_count=%u index=%u object=%p\n",
+                ok,(unsigned long long)saved_r12,c->R14,(unsigned long long)frame[0],item[0],item[1],(unsigned long long)(c->R14/144),
+                (unsigned long long)item_count,(void *)table_ref,(void *)table,table_count,item[0]>>16,(void *)object);
+    }
+    if (getenv("TLG_RENDER_FAULT_DIAG") && image && c->Rip-(uintptr_t)image==0x149a1a0) {
+        uint32_t format_index=0, descriptor[4]={0}, size_bytes=0; SIZE_T got=0;
+        HANDLE self=GetCurrentProcess();
+        int ok=ReadProcessMemory(self,(void *)(uintptr_t)(c->Rbx+0x40),&format_index,sizeof format_index,&got) && got==sizeof format_index;
+        ok=ok && ReadProcessMemory(self,(void *)(uintptr_t)(c->R12+0x60),descriptor,sizeof descriptor,&got) && got==sizeof descriptor;
+        ok=ok && ReadProcessMemory(self,(void *)(uintptr_t)(c->R12+0x180),&size_bytes,sizeof size_bytes,&got) && got==sizeof size_bytes;
+        fprintf(stderr,"  resource diagnostic: valid=%d format_index=%u format_bits=%u format_word=%08llx size=%u descriptor=%08x,%08x,%08x,%08x r12=%016llx r15=%016llx\n",
+                ok,format_index,(unsigned)(c->R11 & 255),c->R10,size_bytes,descriptor[0],descriptor[1],descriptor[2],descriptor[3],c->R12,c->R15);
+    }
+    renderer_guard_report();
     if (gpu_enabled) tlggpu_dump_guest_writes(info);
     /* rbp chain (guest and host code keep frame pointers). */
     uintptr_t rbp=(uintptr_t)c->Rbp;
@@ -233,7 +306,21 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         /* GPU page tracking (write-protected guest pages). */
-        if (gpu_enabled && tlggpu_handle_fault(info,(void *)record->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
+        if (gpu_enabled) {
+            uintptr_t previous=0, previous_target=0;
+            if (fault_site_diag && record->ExceptionInformation[0]==1) {
+                uintptr_t rip=(uintptr_t)info->ContextRecord->Rip;
+                uintptr_t site=image && rip-(uintptr_t)image<0x20000000 ? rip-(uintptr_t)image+1 : UINTPTR_MAX;
+                previous=tlg_fault_site_enter(site);
+                previous_target=tlg_fault_target_enter((uintptr_t)info->ContextRecord->Rax);
+            }
+            int handled=tlggpu_handle_fault(info,(void *)record->ExceptionInformation[1]);
+            if (fault_site_diag && record->ExceptionInformation[0]==1) {
+                tlg_fault_target_leave(previous_target);
+                tlg_fault_site_leave(previous);
+            }
+            if (handled) return EXCEPTION_CONTINUE_EXECUTION;
+        }
     }
     if (code==EXCEPTION_ACCESS_VIOLATION || code==EXCEPTION_ILLEGAL_INSTRUCTION || code==EXCEPTION_PRIV_INSTRUCTION ||
         code==EXCEPTION_STACK_OVERFLOW || code==EXCEPTION_INT_DIVIDE_BY_ZERO || code==EXCEPTION_DATATYPE_MISALIGNMENT) {
@@ -372,6 +459,7 @@ static void fault(int sig, siginfo_t *info, void *context) {
     else
         snprintf(line, sizeof(line), "Fault (signal %d) at RIP %p, address %p\n", sig, (void *)rip, info->si_addr);
     { ssize_t written_=write(2, line, strlen(line)); (void)written_; }
+    renderer_guard_report();
     if (gpu_enabled) tlggpu_dump_guest_writes(context);
     /* Engine ASSERT (int 0x41): the formatted "file(line): func() ASSERT(cond)" message sits in a
      * stack buffer of the asserting frame; its logger may be null, so print it from here. */
@@ -572,6 +660,333 @@ mismatch:
     printf("Lua hook: unavailable (code signature mismatch)\n");
 }
 
+#ifdef _WIN32
+/* Bind guard (the load crash family, 2026-10-28; TLG_BIND_GUARD: 1 fix, the default; 2 log only;
+ * 0 off). A job ({ptr, flags} entries at +0x88, count +0x90) binds what its entries borrow into
+ * its effect (+0x38, vt 0x16f0150): entry flag bit 28 marks an entry changed, job flag bit 30
+ * (+0x40) asks the render thread's consume (0xee5130) for a refresh, which re-borrows the marked
+ * entries, clears each mark (0xee83d8) and then bit 30 (0xee83f3), both plain read-modify-writes.
+ * The main thread's job update (0xe5f310) sets bit 30 first (0xe5f514), then re-inits wrappers
+ * (0xe44a80, their node goes to a deferred delete) and marks their entries (0xe60d0b, 0xe60ecb).
+ * A consume between the two refreshes too early and clears bit 30: the later mark stays with no
+ * refresh asked, and the effect keeps the dropped node after it is freed. The Dispatch then binds
+ * freed memory (path A, 0x1479c24), or CopyResource gets the stale node's resource (+0x2b0, path B:
+ * "CopyResource Error ... ByteWidth is not same"). Before each consume this asks the refresh again
+ * for a job with a mark and no bit 30 (check A). An effect that binds a node or wrapper none of its
+ * entries resolves to while nothing is marked (check C: the mark itself was lost to the plain
+ * writes) gets its borrowing entries marked first. The refresh only overwrites the effect's slots
+ * and borrows each wrapper's current node (making one into the wrapper when missing), so an extra
+ * refresh changes nothing; owned pairs (flag 0x100, new nodes on every mark) are never marked. */
+typedef void (ABI *BindConsume)(void *context, void *packet);
+static BindConsume bind_consume_next;
+static unsigned bind_mode;
+/* check A hits, check C hits, jobs checked, effects compared in full; detail lines */
+static int64_t bind_counts[4], bind_shown[2], bind_lines;
+
+static int bind_heap(uint64_t v, uint64_t n) { return v >= UINT64_C(0x1000000000) && v + n <= UINT64_C(0x1069800000) && !(v & 7); }
+static uint64_t bind_q(uint64_t v) { return *(uint64_t *)(uintptr_t)v; }
+static uint32_t bind_d(uint64_t v) { return *(uint32_t *)(uintptr_t)v; }
+/* The wrapper an entry borrows from (the refresh's resolution by flags & 0xf00000); 0 for none,
+ * 1 when a step is unreadable. */
+static uint64_t bind_wrapper(uint64_t p, uint32_t flags) {
+    if (!p) return 0;
+    switch (flags & 0xf00000) {
+    case 0x200000: {
+        if (!bind_heap(p, 0x90)) return 1;
+        const uint64_t q = bind_q(bind_q(p + 0x88) ? p + 0x88 : p + 0x80);
+        if (!q) return 0;
+        if (!bind_heap(q, 0x50)) return 1;
+        p = bind_q(q + 0x48);
+        break;
+    }
+    case 0x100000:
+        if (!bind_heap(p, 0x50)) return 1;
+        p = bind_q(p + 0x48);
+        break;
+    }
+    return !p || bind_heap(p, 0x40) ? p : 1;
+}
+static int bind_in(const uint64_t *set, unsigned n, uint64_t v) {
+    for (unsigned i = 0; i < n; ++i)
+        if (set[i] == v) return 1;
+    return 0;
+}
+static void bind_note(const char *what, uint64_t job, uint64_t table, int entry, unsigned slot, int index, uint64_t value) {
+    if (__atomic_fetch_add(&bind_lines, 1, __ATOMIC_RELAXED) >= 50) return;
+    const uint64_t p = entry >= 0 ? bind_q(table + 16 * entry) : 0;
+    const uint32_t f = entry >= 0 ? bind_d(table + 16 * entry + 8) : 0;
+    const uint64_t w = entry >= 0 ? bind_wrapper(p, f) : 0;
+    printf("Bind guard: %s (%s): job %#" PRIx64 " vt +%#" PRIx64 " flags %#x dirty %#x", what,
+           bind_mode == 1 ? "refresh asked" : "log only", job, bind_q(job) - (uint64_t)(uintptr_t)image,
+           bind_d(job + 0x40), bind_heap(job, 0x460) ? *(unsigned char *)(uintptr_t)(job + 0x45c) : 0xffu);
+    if (entry >= 0)
+        printf(", entry %d flags %#x ptr %#" PRIx64 " wrapper %#" PRIx64 " node %#" PRIx64, entry, f, p, w,
+               w > 1 ? bind_q(w + 0x38) : 0);
+    if (slot && index >= 0) printf(", effect +%#x[%d] holds %#" PRIx64, slot, index, value);
+    else if (slot) printf(", effect +%#x holds %#" PRIx64, slot, value);
+    printf("\n");
+}
+/* Check C for one job: the effect slot that binds something none of the entries resolves to
+ * (0 when every slot is current or the job cannot be read in full); *index gets the array element
+ * (-1 for a field) and *value what it holds. */
+static unsigned bind_stale(uint64_t eff, uint64_t table, uint32_t count, int *index, uint64_t *value) {
+    uint64_t wrappers[64], nodes[64 + 128], sources[64 + 128];
+    unsigned nw = 0, nn = 0, ns = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t w = bind_wrapper(bind_q(table + 16 * i), bind_d(table + 16 * i + 8));
+        if (w == 1) return 0;
+        if (!w) continue;
+        wrappers[nw++] = w;
+        if (bind_q(w + 0x38)) nodes[nn++] = bind_q(w + 0x38);
+    }
+    const uint64_t owned = bind_q(eff + 0xf8);
+    const uint32_t owned_count = bind_d(eff + 0x100);
+    if (owned_count > 128 || (owned_count && !bind_heap(owned, 8 * owned_count))) return 0;
+    for (uint32_t i = 0; i < owned_count; ++i)
+        if (bind_q(owned + 8 * i)) nodes[nn++] = bind_q(owned + 8 * i);
+    for (unsigned i = 0; i < nn; ++i)
+        if (bind_heap(nodes[i], 0x28)) sources[ns++] = bind_q(nodes[i] + 0x20);
+    /* {ptr, u32 count, u32 cap}: nodes at +0x48 +0x80 +0xb8 +0xd8, wrappers at +0x30 +0x68 +0xa0 */
+    static const unsigned arrays[7] = {0x48, 0x80, 0xb8, 0xd8, 0x30, 0x68, 0xa0};
+    for (unsigned a = 0; a < 7; ++a) {
+        const uint64_t arr = bind_q(eff + arrays[a]);
+        const uint32_t n = bind_d(eff + arrays[a] + 8);
+        if (n > 256 || (n && !bind_heap(arr, 8 * n))) return 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint64_t v = bind_q(arr + 8 * i);
+            if (v && !(a < 4 ? bind_in(nodes, nn, v) : bind_in(wrappers, nw, v))) {
+                *index = (int)i;
+                *value = v;
+                return arrays[a];
+            }
+        }
+    }
+    static const unsigned fields[4] = {0x2c0, 0x2c8, 0x2b0, 0x2b8};   /* wrappers, then node sources */
+    for (unsigned a = 0; a < 4; ++a) {
+        const uint64_t v = bind_q(eff + fields[a]);
+        if (v && !(a < 2 ? bind_in(wrappers, nw, v) : bind_in(sources, ns, v))) {
+            *index = -1;
+            *value = v;
+            return fields[a];
+        }
+    }
+    __atomic_fetch_add(&bind_counts[3], 1, __ATOMIC_RELAXED);
+    return 0;
+}
+static void bind_guard_check(void *packet) {
+    const unsigned char *link = *(unsigned char **)((unsigned char *)packet + 0x29e10);
+    for (unsigned n = 0; link && n < 65536; ++n, link = *(unsigned char **)link) {
+        const uint64_t job = *(uint64_t *)(link + 8);
+        if (!bind_heap(job, 0x98)) continue;
+        uint32_t *flags = (uint32_t *)(uintptr_t)(job + 0x40);
+        const uint64_t eff = bind_q(job + 0x38), table = bind_q(job + 0x88);
+        const uint32_t count = bind_d(job + 0x90);
+        if (!eff || (__atomic_load_n(flags, __ATOMIC_RELAXED) & 0xc0000000) || !count || count > 64 ||
+            !bind_heap(table, 16 * count))
+            continue;
+        __atomic_fetch_add(&bind_counts[2], 1, __ATOMIC_RELAXED);
+        int marked = -1;
+        for (uint32_t i = 0; i < count && marked < 0; ++i)
+            if (bind_d(table + 16 * i + 8) & 0x10000000) marked = (int)i;
+        if (marked >= 0) {   /* check A */
+            bind_note("entry marked, no refresh asked", job, table, marked, 0, -1, 0);
+            if (bind_mode == 1) __atomic_fetch_or(flags, 0x40000000, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&bind_counts[0], 1, __ATOMIC_RELAXED);
+            continue;
+        }
+        uint64_t value = 0;
+        int index = -1;
+        const unsigned slot = bind_heap(eff, 0x2d8) && bind_q(eff) == (uint64_t)(uintptr_t)(image + 0x16f0150)
+                              ? bind_stale(eff, table, count, &index, &value) : 0;
+        if (!slot) continue;
+        bind_note("effect binds a stale object, no entry marked", job, table, -1, slot, index, value);
+        __atomic_fetch_add(&bind_counts[1], 1, __ATOMIC_RELAXED);
+        if (bind_mode != 1) continue;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t *f = (uint32_t *)(uintptr_t)(table + 16 * i + 8);
+            const uint32_t now = *f;
+            if (!(now & 0x100) && (now & 0xfe00) && bind_wrapper(bind_q(table + 16 * i), now) > 1)
+                __atomic_fetch_or(f, 0x10000000, __ATOMIC_RELAXED);
+        }
+        __atomic_fetch_or(flags, 0x40000000, __ATOMIC_RELAXED);
+    }
+}
+static ABI void bind_guard_consume(void *context, void *packet) {
+    bind_guard_check(packet);
+    bind_consume_next(context, packet);
+    static uint64_t last;
+    const uint64_t now = GetTickCount64();
+    if (now - last < 10000) return;
+    last = now;
+    const int64_t a = __atomic_load_n(&bind_counts[0], __ATOMIC_RELAXED), c = __atomic_load_n(&bind_counts[1], __ATOMIC_RELAXED);
+    if (bind_mode == 1 && a == bind_shown[0] && c == bind_shown[1]) return;   /* log only: every 10 s */
+    bind_shown[0] = a;
+    bind_shown[1] = c;
+    printf("Bind guard: so far %" PRId64 " marked entries with no refresh asked, %" PRId64
+           " stale bindings with no entry marked (%s); %" PRId64 " jobs checked, %" PRId64 " effects compared\n", a, c,
+           bind_mode == 1 ? "refresh asked each time" : "log only", __atomic_load_n(&bind_counts[2], __ATOMIC_RELAXED),
+           __atomic_load_n(&bind_counts[3], __ATOMIC_RELAXED));
+}
+static void install_bind_guard(Segment *segments, uint64_t count) {
+    const char *mode = getenv("TLG_BIND_GUARD");
+    bind_mode = mode ? (unsigned)strtoul(mode, NULL, 0) : 1;
+    if (!bind_mode) return;
+    /* the consume's refresh test and its bit 30 clear */
+    static const unsigned char test[9] = {0x41,0x8b,0x46,0x40, 0xa9,0x00,0x00,0x00,0x40};
+    static const unsigned char clear[13] = {0x41,0x8b,0x46,0x40, 0x25,0xff,0xff,0xff,0xbf, 0x41,0x89,0x46,0x40};
+    const uint64_t call = 0xc577f4, consume = 0xee5130;
+    int32_t relative;
+    if (!mapped(segments, count, 0xee7814, sizeof(test)) || memcmp(image + 0xee7814, test, sizeof(test)) ||
+        !mapped(segments, count, 0xee83f3, sizeof(clear)) || memcmp(image + 0xee83f3, clear, sizeof(clear)) ||
+        !mapped(segments, count, call, 5) || image[call] != 0xe8)
+        goto mismatch;
+    memcpy(&relative, image + call + 1, 4);
+    const uint64_t target = call + 5 + (int64_t)relative;   /* the consume, or another hook's stub */
+    if (target != consume && mapped(segments, count, target, 1)) goto mismatch;
+    unsigned char *stub = allocate(page_size);
+    static const unsigned char jump[] = {0x48,0xb8, 0,0,0,0,0,0,0,0, 0xff,0xe0}; /* movabs rax; jmp rax */
+    const uintptr_t hook = (uintptr_t)bind_guard_consume;
+    memcpy(stub, jump, sizeof(jump));
+    memcpy(stub + 2, &hook, 8);
+    const int64_t delta = (int64_t)(uintptr_t)stub - (int64_t)(uintptr_t)(image + call + 5);
+    if (delta < INT32_MIN || delta > INT32_MAX) {
+        printf("Bind guard: unavailable (outside relative-call range)\n");
+        return;
+    }
+    bind_consume_next = (BindConsume)((uintptr_t)image + target);
+    protect(stub, page_size, 5);
+    relative = (int32_t)delta;
+    memcpy(image + call + 1, &relative, 4);
+    printf("Bind guard: ready (%s)\n", bind_mode == 1 ? "fix" : "log only");
+    return;
+mismatch:
+    printf("Bind guard: unavailable (code signature mismatch)\n");
+}
+#endif
+
+#ifdef _WIN32
+/* Re-init lock (load crash #19, divide by zero at 0x149a1a0; TLG_REINIT_LOCK: 1 fix, the default;
+ * 0 off). The main thread's job update re-inits a buffer wrapper (0xe44a80 from 0xe60c0f or
+ * 0xe60dd2): its reset (0xe43620) drops the wrapper's node (+0x38) and clears its SRV/UAV bits
+ * (+0x5c & 0x10) and extra bind flags (+0x60); the caller puts the flags back only after the
+ * re-init returns (0xe60c1e, 0xe60de1). A render-thread consume (0xee5130) that refreshes the job
+ * in that gap finds no node and builds one (0xc45170) from the half state: the buffer gets no
+ * STRUCTURED flag while the view keeps the structured format 0, and the view create (0x14999e0)
+ * divides by an element size of 0. Failing that view is no fix: the consume then stores the
+ * missing node and reads it (0xee6f01). So both sides take one lock, as the game's own source would
+ * have to: the job update from the re-init call until the flags are back, each of the consume's 8
+ * node builds from the build until the node is stored (the call to 0xe44c50 right after). Re-inits
+ * and node builds happen at loads, so the lock is almost never contended; a wait over 1 s goes on
+ * without the lock and says so, so it can never hang the game. */
+static uint32_t reinit_owner;   /* thread id holding the lock, 0 = free */
+static unsigned reinit_depth;   /* nested takes by the owner */
+static int64_t reinit_waits;
+
+static ABI void reinit_lock(void) {
+    const uint32_t self = (uint32_t)GetCurrentThreadId();
+    if (__atomic_load_n(&reinit_owner, __ATOMIC_RELAXED) == self) {
+        ++reinit_depth;
+        return;
+    }
+    uint64_t start = 0;
+    for (unsigned spin = 0;; ++spin) {
+        uint32_t free_ = 0;
+        if (__atomic_compare_exchange_n(&reinit_owner, &free_, self, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
+        if (spin < 100) {
+            __builtin_ia32_pause();
+            continue;
+        }
+        if (!start) start = GetTickCount64();
+        const uint64_t waited = GetTickCount64() - start;
+        if (waited > 1000) {
+            printf("Re-init lock: thread %u gave up after %" PRIu64 " ms (held by thread %u), going on without it\n",
+                   self, waited, __atomic_load_n(&reinit_owner, __ATOMIC_RELAXED));
+            return;
+        }
+        Sleep(spin < 1000 ? 0 : 1);
+    }
+    if (!start) return;
+    const int64_t n = __atomic_add_fetch(&reinit_waits, 1, __ATOMIC_RELAXED);
+    if (n <= 20 || !(n % 100))
+        printf("Re-init lock: thread %u waited %" PRIu64 " ms for a buffer re-init (%" PRId64 " so far)\n", self,
+               GetTickCount64() - start, n);
+}
+static ABI void reinit_unlock(void) {
+    if (__atomic_load_n(&reinit_owner, __ATOMIC_RELAXED) != (uint32_t)GetCurrentThreadId()) return;   /* gave up */
+    if (reinit_depth) {
+        --reinit_depth;
+        return;
+    }
+    __atomic_store_n(&reinit_owner, 0, __ATOMIC_RELEASE);
+}
+/* push the 6 argument registers; sub rsp, 8; movabs rax, hook; call rax; add rsp, 8; pop them;
+ * movabs rax, next; jmp rax (entered by the site's call, so next sees the site's arguments) */
+static void reinit_stub(unsigned char *stub, uintptr_t hook, uintptr_t next) {
+    static const unsigned char body[48] = {0x57, 0x56, 0x52, 0x51, 0x41,0x50, 0x41,0x51, 0x48,0x83,0xec,0x08,
+        0x48,0xb8, 0,0,0,0,0,0,0,0, 0xff,0xd0, 0x48,0x83,0xc4,0x08, 0x41,0x59, 0x41,0x58, 0x59, 0x5a, 0x5e, 0x5f,
+        0x48,0xb8, 0,0,0,0,0,0,0,0, 0xff,0xe0};
+    memcpy(stub, body, sizeof(body));
+    memcpy(stub + 14, &hook, 8);
+    memcpy(stub + 38, &next, 8);
+}
+static void install_reinit_lock(Segment *segments, uint64_t count) {
+    const char *mode = getenv("TLG_REINIT_LOCK");
+    if (mode && !strtoul(mode, NULL, 0)) return;
+    /* each site is a call: stubs 0 and 1 take the lock and go on to the call's target, stub 2
+     * releases it first */
+    static const struct { uint64_t site, target; unsigned stub; } calls[] = {
+        {0xe60c0f, 0xe44a80, 0}, {0xe60dd2, 0xe44a80, 0},   /* job update: the re-init */
+        {0xee5240, 0xc45170, 1}, {0xee64d0, 0xc45170, 1}, {0xee6660, 0xc45170, 1}, {0xee67f0, 0xc45170, 1},
+        {0xee6975, 0xc45170, 1}, {0xee6af5, 0xc45170, 1}, {0xee6c75, 0xc45170, 1}, {0xee6df3, 0xc45170, 1},
+        {0xee525c, 0xe44c50, 2}, {0xee64ee, 0xe44c50, 2}, {0xee667e, 0xe44c50, 2}, {0xee680e, 0xe44c50, 2},
+        {0xee6993, 0xe44c50, 2}, {0xee6b13, 0xe44c50, 2}, {0xee6c93, 0xe44c50, 2}, {0xee6e11, 0xe44c50, 2}};
+    /* job update: or [r12+0x5c], ebx (the flags back), made a call to stub 3 */
+    static const unsigned char flags_back[5] = {0x41,0x09,0x5c,0x24,0x5c};
+    static const uint64_t restores[2] = {0xe60c1e, 0xe60de1};
+    const unsigned ncalls = sizeof(calls) / sizeof(calls[0]);
+    for (unsigned i = 0; i < ncalls; ++i) {
+        int32_t relative;
+        if (!mapped(segments, count, calls[i].site, 5) || image[calls[i].site] != 0xe8) goto mismatch;
+        memcpy(&relative, image + calls[i].site + 1, 4);
+        if (calls[i].site + 5 + (int64_t)relative != calls[i].target) goto mismatch;
+    }
+    for (unsigned i = 0; i < 2; ++i)
+        if (!mapped(segments, count, restores[i], 5) || memcmp(image + restores[i], flags_back, 5)) goto mismatch;
+    unsigned char *stub = allocate(page_size);
+    reinit_stub(stub, (uintptr_t)reinit_lock, (uintptr_t)image + 0xe44a80);
+    reinit_stub(stub + 64, (uintptr_t)reinit_lock, (uintptr_t)image + 0xc45170);
+    reinit_stub(stub + 128, (uintptr_t)reinit_unlock, (uintptr_t)image + 0xe44c50);
+    /* or [r12+0x5c], ebx; push rax, rcx, rdx, rsi, rdi, r8-r11; movabs rax, unlock; call rax; pop them;
+     * ret (the code after only overwrites the flags) */
+    static const unsigned char back[44] = {0x41,0x09,0x5c,0x24,0x5c, 0x50, 0x51, 0x52, 0x56, 0x57, 0x41,0x50,
+        0x41,0x51, 0x41,0x52, 0x41,0x53, 0x48,0xb8, 0,0,0,0,0,0,0,0, 0xff,0xd0, 0x41,0x5b, 0x41,0x5a, 0x41,0x59,
+        0x41,0x58, 0x5f, 0x5e, 0x5a, 0x59, 0x58, 0xc3};
+    const uintptr_t unlock = (uintptr_t)reinit_unlock;
+    memcpy(stub + 192, back, sizeof(back));
+    memcpy(stub + 212, &unlock, 8);
+    for (unsigned i = 0; i < ncalls + 2; ++i) {
+        const uint64_t site = i < ncalls ? calls[i].site : restores[i - ncalls];
+        const int64_t delta = (int64_t)(uintptr_t)(stub + 64 * (i < ncalls ? calls[i].stub : 3)) -
+                              (int64_t)(uintptr_t)(image + site + 5);
+        if (delta < INT32_MIN || delta > INT32_MAX) {
+            printf("Re-init lock: unavailable (outside relative-call range)\n");
+            return;
+        }
+    }
+    protect(stub, page_size, 5);
+    for (unsigned i = 0; i < ncalls + 2; ++i) {
+        const uint64_t site = i < ncalls ? calls[i].site : restores[i - ncalls];
+        const int32_t relative = (int32_t)((int64_t)(uintptr_t)(stub + 64 * (i < ncalls ? calls[i].stub : 3)) -
+                                           (int64_t)(uintptr_t)(image + site + 5));
+        image[site] = 0xe8;
+        memcpy(image + site + 1, &relative, 4);
+    }
+    printf("Re-init lock: ready\n");
+    return;
+mismatch:
+    printf("Re-init lock: unavailable (code signature mismatch)\n");
+}
+#endif
 /* G3PATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap
  * function pointers): the patch holds the address at the patches' base, rebased here. */
@@ -759,6 +1174,8 @@ int main(int argc, char **argv) {
     tlggpu_register_kernel();
 #ifdef _WIN32
     SYSTEM_INFO system_info; GetSystemInfo(&system_info); page_size = system_info.dwPageSize;
+    const char *site_diag=getenv("TLG_READBACK_REUSE_DIAG");
+    fault_site_diag=site_diag && site_diag[0]=='1' && site_diag[1]=='\0';
     AddVectoredExceptionHandler(1, vectored_fault);
     SetUnhandledExceptionFilter(unhandled_fault);
     if (getenv("TLG_STRICT_HANDLES")) {
@@ -904,10 +1321,15 @@ int main(int argc, char **argv) {
         else red_zone_area = round_page(isa_red_zone_code_size(isa_table));
         if (!red_zone_area) red_zone_on = 0;
     }
-    image = allocate(round_page(size) + stub_area + red_zone_area);
+    /* Guard the TLG AsyncMap result consumer before it dereferences the table entry.
+     * The exact 1.03 code signature is checked below; set TLG_RENDERER_GUARD=0 to opt out. */
+    const char *guard_env = getenv("TLG_RENDERER_GUARD");
+    const int guard_requested = !guard_env || !strcmp(guard_env,"1");
+    size_t guard_area = guard_requested ? 2 * page_size : 0;
+    image = allocate(round_page(size) + stub_area + red_zone_area + guard_area);
     unsigned char *stubs = image + round_page(size);
 #ifndef _WIN32
-    guest_code_end = (uintptr_t)image + round_page(size) + stub_area + red_zone_area;
+    guest_code_end = (uintptr_t)image + round_page(size) + stub_area + red_zone_area + guard_area;
 #endif
     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
     fclose(f);
@@ -994,6 +1416,10 @@ int main(int argc, char **argv) {
     if (patch_file) apply_patches(patch_file, segments, ns, relocs, nr);
     if (gpu_enabled) install_lua_hook(segments, ns);
 #ifdef _WIN32
+    if (gpu_enabled) install_bind_guard(segments, ns);
+    if (gpu_enabled) install_reinit_lock(segments, ns);
+#endif
+#ifdef _WIN32
     printf("Guest TCB loads redirected to the TEB TLS slot: %" PRIu64 "\n", patch_tcb_loads(segments, ns));
 #endif
     if (isa_table) {
@@ -1020,6 +1446,44 @@ int main(int argc, char **argv) {
         }
         runtime_set_report_hook(isa_report_hook);
         protect(stubs, stub_area + red_zone_area, 5);
+    }
+    if (guard_requested) {
+        /* The preceding lookup has eax=index, rdx=&table, rcx=table; the invalid path
+         * skips directly to the loop increment, before any object locks were acquired. */
+        static const unsigned char before[] = {0xc1,0xeb,0x10,0x48,0x89,0x9d,0x08,0xfb,0xff,0xff};
+        static const unsigned char increment[] = {0x48,0x8b,0x85,0x00,0xfb,0xff,0xff,0x48,0xff,0xc0};
+        static const unsigned char lock_start[] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56};
+        unsigned char *guard = stubs + stub_area + red_zone_area;
+        if (size > 0xc4d314 && !memcmp(image+0xc4cdba,before,sizeof before) &&
+            !memcmp(image+0xc4d30a,increment,sizeof increment) &&
+            !memcmp(image+0x271980,lock_start,sizeof lock_start) &&
+            renderer_guard_install(image+0xc4cdc4,guard,image+0x271980,image+0xc4cdd1,image+0xc4d30a,guard+page_size)) {
+            renderer_guard_skips=(uint64_t *)(guard+page_size);
+            atexit(renderer_guard_report);
+            const char *format_env=getenv("TLG_FORMAT_GUARD");
+            if (format_env && !strcmp(format_env,"1")) {
+                static const unsigned char after[] = {0x31,0xd2,0x45,0x31,0xf6,0xf7,0xf6,0x39,0xc8};
+                static const unsigned char cleanup[] = {0x48,0x83,0xc3,0x08,0x48,0xc7,0xc0,0xff,0xff,0xff,0xff};
+                if (size > 0x149a384 && !memcmp(image+0x149a19b,after,sizeof after) &&
+                    !memcmp(image+0x149a379,cleanup,sizeof cleanup) &&
+                    format_guard_install(image+0x149a193,guard+128,image+0x149a19b,image+0x149a379,guard+page_size+8)) {
+                    format_guard_skips=(uint64_t *)(guard+page_size+8);
+                    printf("Format guard: zero-byte format uses resource error cleanup (experimental)\n");
+                } else printf("Format guard: incompatible image; not applied\n");
+            }
+            protect(guard,page_size,5);
+            printf("Renderer guard: invalid AsyncMap entries will be skipped (TLG_RENDERER_GUARD=0 disables)\n");
+#ifdef _WIN32
+            const char *monitor=getenv("TLG_RENDERER_GUARD_MONITOR");
+            if (monitor && !strcmp(monitor,"1")) {
+                HANDLE thread=CreateThread(NULL,0,renderer_guard_monitor,NULL,0,NULL);
+                if (thread) CloseHandle(thread);
+                else fprintf(stderr,"Renderer guard: monitor could not start (%lu)\n",GetLastError());
+            }
+#endif
+        } else {
+            printf("Renderer guard: incompatible image; not applied\n");
+        }
     }
     protect(traps, round_page((import_count + 1) * 32), 5);
     if (trace_stubs) protect(trace_stubs, round_page((import_count + 1) * TRACE_STUB_SIZE), 5);
